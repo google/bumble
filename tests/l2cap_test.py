@@ -394,6 +394,40 @@ async def test_enhanced_credit_based_flow_control_connection():
 
 
 # -----------------------------------------------------------------------------
+def test_enhanced_credit_based_server_channels_keyed_by_destination_cid() -> None:
+    '''Enhanced (0x17) LE CoC channels accepted by a server must be registered in
+    le_coc_channels under the peer's source CID (our destination CID), matching the
+    keying used by the flow-control-credit lookup and channel teardown.'''
+    manager = l2cap.ChannelManager()
+    manager.host = mock.Mock()
+    manager.create_le_credit_based_server(
+        spec=l2cap.LeCreditBasedChannelSpec(psm=0x80), handler=lambda channel: None
+    )
+
+    connection = mock.Mock()
+    connection.handle = 1
+    connection.peer_address = 'AA:BB:CC:DD:EE:FF'
+
+    manager.on_l2cap_credit_based_connection_request(
+        connection,
+        l2cap.L2CAP_LE_SIGNALING_CID,
+        l2cap.L2CAP_Credit_Based_Connection_Request(
+            identifier=1,
+            spsm=0x80,
+            mtu=1024,
+            mps=1024,
+            initial_credits=16,
+            source_cid=[0x50, 0x52],
+        ),
+    )
+
+    channels = manager.le_coc_channels[connection.handle]
+    assert set(channels) == {0x50, 0x52}
+    assert manager.find_le_coc_channel(connection.handle, 0x50) is not None
+    assert manager.find_le_coc_channel(connection.handle, 0x52) is not None
+
+
+# -----------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_enhanced_credit_based_flow_control_connection_failure_no_psm():
     devices = await TwoDevices.create_with_connection()
