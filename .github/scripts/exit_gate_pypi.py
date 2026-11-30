@@ -40,9 +40,7 @@ def _parse_metadata(raw: bytes, source: pathlib.Path) -> tuple[str, str]:
     name = msg.get("Name")
     version = msg.get("Version")
     if not name or not version:
-        raise SystemExit(
-            f"ERROR: Missing Name/Version metadata header in {source}"
-        )
+        raise SystemExit(f"ERROR: Missing Name/Version metadata header in {source}")
     return normalize_package_name(name), version.strip()
 
 
@@ -62,19 +60,14 @@ def collect_packages(dist_dir: pathlib.Path) -> list[tuple[str, str]]:
     for sdist_path in sorted(dist_dir.glob("*.tar.gz")):
         with tarfile.open(sdist_path, "r:gz") as tf:
             for member in tf.getmembers():
-                if (
-                    member.name.endswith("/PKG-INFO")
-                    and member.name.count("/") == 1
-                ):
+                if member.name.endswith("/PKG-INFO") and member.name.count("/") == 1:
                     extracted = tf.extractfile(member)
                     if extracted is not None:
                         packages.add(_parse_metadata(extracted.read(), sdist_path))
                     break
 
     if not packages:
-        raise SystemExit(
-            f"ERROR: No .whl or .tar.gz metadata found under {dist_dir}"
-        )
+        raise SystemExit(f"ERROR: No .whl or .tar.gz metadata found under {dist_dir}")
     return sorted(packages)
 
 
@@ -143,9 +136,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        description="OSS Exit Gate PyPI staging helper."
-    )
+    parser = argparse.ArgumentParser(description="OSS Exit Gate PyPI staging helper.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     cleanup_parser = subparsers.add_parser(
