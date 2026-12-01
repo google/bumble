@@ -2839,7 +2839,7 @@ class ChannelManager:
                 True,
             )
             connection_channels[source_cid] = channel
-            le_connection_channels[source_cid] = channel
+            le_connection_channels[destination_cid] = channel
             server.on_connection(channel)
 
         # Respond
