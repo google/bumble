@@ -935,13 +935,19 @@ class Client:
 
         The IDs are sent in ascending order without duplicates, as required by
         the specification (Vol 3, Part B - 4.6.1 and 4.7.1), whatever order the
-        caller passed them in. Some peers (iOS for instance) silently drop the
-        attributes that are out of order from their response.
+        caller passed them in. Overlapping ranges are merged. Some peers (iOS
+        for instance) silently drop the attributes that are out of order from
+        their response.
         """
-        ranges = {
+        ranges: list[tuple[int, int]] = []
+        for start, end in sorted(
             attribute_id if isinstance(attribute_id, tuple) else (attribute_id,) * 2
             for attribute_id in attribute_ids
-        }
+        ):
+            if ranges and start <= ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+            else:
+                ranges.append((start, end))
         return DataElement.sequence(
             [
                 (
@@ -949,7 +955,7 @@ class Client:
                     if start == end
                     else DataElement.unsigned_integer_32(start << 16 | end)
                 )
-                for start, end in sorted(ranges)
+                for start, end in ranges
             ]
         )
 

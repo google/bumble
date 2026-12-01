@@ -419,6 +419,33 @@ async def test_attribute_ids_sent_in_ascending_order():
 
 
 # -----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "attribute_ids, expected",
+    [
+        # An ID covered by a range
+        ([4, (0x0000, 0xFFFF), 1], [(0x0000, 0xFFFF)]),
+        # Overlapping ranges
+        ([(5, 20), (1, 10)], [(1, 20)]),
+        # A range nested in another one
+        ([(1, 20), (5, 10), 30], [(1, 20), (30, 30)]),
+        # Adjacent IDs stay separate
+        ([2, 1, (3, 4)], [(1, 1), (2, 2), (3, 4)]),
+    ],
+)
+def test_attribute_id_ranges_merged(attribute_ids, expected):
+    assert Client._attribute_id_list(attribute_ids) == DataElement.sequence(
+        [
+            (
+                DataElement.unsigned_integer_16(start)
+                if start == end
+                else DataElement.unsigned_integer_32(start << 16 | end)
+            )
+            for start, end in expected
+        ]
+    )
+
+
+# -----------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_service_search_attribute_with_continuation():
     # Setup connections
