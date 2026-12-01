@@ -1890,6 +1890,9 @@ class AdvertisingData:
         if ad_type in (AdvertisingData.Type.ADVERTISING_INTERVAL,):
             return cast(int, struct.unpack('<H', ad_data)[0])
 
+        if ad_type == AdvertisingData.Type.ADVERTISING_INTERVAL_LONG:
+            return int.from_bytes(ad_data, byteorder='little')
+
         if ad_type == AdvertisingData.Type.CLASS_OF_DEVICE:
             return cast(int, struct.unpack('<I', bytes([*ad_data, 0]))[0])
 
@@ -1964,6 +1967,7 @@ class AdvertisingData:
             AdvertisingData.Type.TX_POWER_LEVEL,
             AdvertisingData.Type.FLAGS,
             AdvertisingData.Type.ADVERTISING_INTERVAL,
+            AdvertisingData.Type.ADVERTISING_INTERVAL_LONG,
             AdvertisingData.Type.CLASS_OF_DEVICE,
         ],
         raw: Literal[False] = False,
@@ -2057,6 +2061,7 @@ class AdvertisingData:
             AdvertisingData.Type.TX_POWER_LEVEL,
             AdvertisingData.Type.FLAGS,
             AdvertisingData.Type.ADVERTISING_INTERVAL,
+            AdvertisingData.Type.ADVERTISING_INTERVAL_LONG,
             AdvertisingData.Type.CLASS_OF_DEVICE,
         ],
         raw: Literal[False] = False,

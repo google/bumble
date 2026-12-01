@@ -68,6 +68,20 @@ def test_ad_data_legacy_constants_pick_the_same_overload() -> None:
 
 
 # -----------------------------------------------------------------------------
+def test_long_advertising_interval() -> None:
+    interval_type = AdvertisingData.Type.ADVERTISING_INTERVAL_LONG
+    interval_24 = bytes([0x03, 0x02, 0x01])
+    interval_32 = bytes([0x04, 0x03, 0x02, 0x01])
+    ad = AdvertisingData([(interval_type, interval_24), (interval_type, interval_32)])
+
+    assert_type(ad.get(AdvertisingData.Type.ADVERTISING_INTERVAL_LONG), int | None)
+    assert_type(ad.get_all(AdvertisingData.Type.ADVERTISING_INTERVAL_LONG), list[int])
+    assert ad.get(interval_type) == 0x010203
+    assert ad.get_all(interval_type) == [0x010203, 0x01020304]
+    assert ad.get(interval_type, raw=True) == interval_24
+
+
+# -----------------------------------------------------------------------------
 def test_get_dict_key_by_value():
     dictionary = {"A": 1, "B": 2}
     assert get_dict_key_by_value(dictionary, 1) == "A"
