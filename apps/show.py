@@ -116,6 +116,7 @@ class SnoopPacketReader:
                     packet_type = hci.HCI_ACL_DATA_PACKET
 
             return (
+                ts_dt,
                 packet_flags & 1,
                 bytes([packet_type]) + self.source.read(included_length),
             )

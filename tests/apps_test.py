@@ -18,6 +18,7 @@ import asyncio
 import datetime
 import json
 import pathlib
+import struct
 import urllib.request
 from typing import Any
 
@@ -131,6 +132,27 @@ def test_show_tool() -> None:
     hci_data_file = pathlib.Path(__file__).parent / "hci_data_001.bin"
     result = runner.invoke(main_cmd, ["--format", "h4", str(hci_data_file)])
     assert result.exit_code == 0
+
+
+def test_show_h1_snoop(tmp_path: pathlib.Path) -> None:
+    capture = tmp_path / "h1.btsnoop"
+    # H1 stores the command without an H4 packet type byte.
+    reset_command = bytes.fromhex("03 0C 00")
+    packet_size = len(reset_command)
+    timestamp = 0x00E03AB44A676000 + 123456
+    capture.write_bytes(
+        struct.pack(">8sII", b"btsnoop\0", 1, 1001)
+        + struct.pack(">IIIIQ", packet_size, packet_size, 0x02, 0, timestamp)
+        + reset_command
+    )
+
+    runner = click.testing.CliRunner()
+    result = runner.invoke(show.main, ["--format", "snoop", str(capture)])
+    assert result.exit_code == 0
+    assert (
+        "[2000-01-01 00:00:00.123456][HOST->CONTROLLER] HCI_RESET_COMMAND"
+        in click.unstyle(result.output)
+    )
 
 
 def test_unbond(tmp_path: pathlib.Path) -> None:
