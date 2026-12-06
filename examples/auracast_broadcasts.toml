@@ -12,8 +12,8 @@ name = "Broadcast 2"
 id = 5678
 language="fr"
 program_info="Classical"
-[[broadcasts.sources]]
-input = "file:audio_2.wav"
-[broadcasts.sources.manufacturer_data]
+[broadcasts.manufacturer_data]
 company_id = 87
 data = "00000000000000000000000000000000dffd"
+[[broadcasts.sources]]
+input = "file:audio_2.wav"
