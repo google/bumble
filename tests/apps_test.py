@@ -98,6 +98,20 @@ def test_app_help(app_main: Any) -> None:
     assert "Usage:" in result.output
 
 
+@pytest.mark.skipif(auracast is None, reason="lc3 is not installed")
+def test_auracast_broadcast_list_manufacturer_data() -> None:
+    example = (
+        pathlib.Path(__file__).parents[1] / "examples" / "auracast_broadcasts.toml"
+    )
+    first, second = auracast.parse_broadcast_list(str(example))
+
+    assert first.manufacturer_data is None
+    assert second.manufacturer_data == (
+        87,
+        bytes.fromhex("00000000000000000000000000000000dffd"),
+    )
+
+
 def test_ble_rpa_tool() -> None:
     runner = click.testing.CliRunner()
     main_cmd: Any = ble_rpa_tool.main

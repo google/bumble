@@ -126,11 +126,12 @@ def parse_broadcast_list(filename: str) -> Sequence[Broadcast]:
                     )
                 )
 
-            manufacturer_data = broadcast.get("manufacturer_data")
-            if manufacturer_data is not None:
+            manufacturer_data_config = broadcast.get("manufacturer_data")
+            manufacturer_data = None
+            if manufacturer_data_config is not None:
                 manufacturer_data = (
-                    manufacturer_data.get("company_id"),
-                    bytes.fromhex(manufacturer_data["data"]),
+                    manufacturer_data_config["company_id"],
+                    bytes.fromhex(manufacturer_data_config["data"]),
                 )
             broadcasts.append(
                 Broadcast(
@@ -139,7 +140,7 @@ def parse_broadcast_list(filename: str) -> Sequence[Broadcast]:
                     broadcast_id=broadcast.get("id", AURACAST_DEFAULT_BROADCAST_ID),
                     broadcast_name=broadcast["name"],
                     broadcast_code=broadcast.get("code"),
-                    manufacturer_data=broadcast.get("manufacturer_data"),
+                    manufacturer_data=manufacturer_data,
                     language=broadcast.get("language"),
                     program_info=broadcast.get("program_info"),
                 )
