@@ -926,8 +926,9 @@ class Client:
 
         return service_record_handle_list
 
-    @staticmethod
+    @classmethod
     def _attribute_id_list(
+        cls,
         attribute_ids: Iterable[int | tuple[int, int]],
     ) -> DataElement:
         """
