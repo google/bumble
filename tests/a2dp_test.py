@@ -288,9 +288,10 @@ def test_unsupported_standard_codec_information_round_trip(codec_type):
     )
 
     assert capabilities.media_codec_information == codec_data
-    assert capabilities.service_capabilities_bytes == bytes(
-        [avdtp.MediaType.AUDIO, codec_type]
-    ) + codec_data
+    assert (
+        capabilities.service_capabilities_bytes
+        == bytes([avdtp.MediaType.AUDIO, codec_type]) + codec_data
+    )
 
 
 # -----------------------------------------------------------------------------
