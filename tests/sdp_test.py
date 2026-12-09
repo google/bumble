@@ -380,6 +380,73 @@ async def test_service_search_attribute():
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
+async def test_attribute_ids_sent_in_ascending_order():
+    devices = TwoDevices()
+    await devices.setup_connection()
+    devices.devices[0].sdp_server.service_records.update(sdp_records())
+
+    async with Client(devices.connections[1]) as client:
+        requests = []
+        send_request = client.send_request
+
+        async def spy(request):
+            requests.append(request)
+            return await send_request(request)
+
+        client.send_request = spy
+
+        # Out of order, with a duplicate and a range
+        attribute_ids = [
+            SDP_PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE_ID,
+            (0x0100, 0x0200),
+            SDP_SERVICE_CLASS_ID_LIST_ATTRIBUTE_ID,
+            SDP_PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE_ID,
+        ]
+        expected = [
+            DataElement.unsigned_integer_16(SDP_SERVICE_CLASS_ID_LIST_ATTRIBUTE_ID),
+            DataElement.unsigned_integer_16(SDP_PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE_ID),
+            DataElement.unsigned_integer_32(0x0100 << 16 | 0x0200),
+        ]
+
+        await client.search_attributes([SDP_PUBLIC_BROWSE_ROOT], attribute_ids)
+        await client.get_attributes(0x00010001, attribute_ids)
+
+        assert len(requests) == 2
+        for request in requests:
+            assert bytes(request.attribute_id_list) == bytes(
+                DataElement.sequence(expected)
+            )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "attribute_ids, expected",
+    [
+        # An ID covered by a range
+        ([4, (0x0000, 0xFFFF), 1], [(0x0000, 0xFFFF)]),
+        # Overlapping ranges
+        ([(5, 20), (1, 10)], [(1, 20)]),
+        # A range nested in another one
+        ([(1, 20), (5, 10), 30], [(1, 20), (30, 30)]),
+        # Adjacent IDs stay separate
+        ([2, 1, (3, 4)], [(1, 1), (2, 2), (3, 4)]),
+    ],
+)
+def test_attribute_id_ranges_merged(attribute_ids, expected):
+    assert Client._attribute_id_list(attribute_ids) == DataElement.sequence(
+        [
+            (
+                DataElement.unsigned_integer_16(start)
+                if start == end
+                else DataElement.unsigned_integer_32(start << 16 | end)
+            )
+            for start, end in expected
+        ]
+    )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
 async def test_service_search_attribute_with_continuation():
     # Setup connections
     devices = TwoDevices()

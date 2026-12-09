@@ -926,6 +926,40 @@ class Client:
 
         return service_record_handle_list
 
+    @classmethod
+    def _attribute_id_list(
+        cls,
+        attribute_ids: Iterable[int | tuple[int, int]],
+    ) -> DataElement:
+        """
+        Build the AttributeIDList parameter of an attribute request.
+
+        The IDs are sent in ascending order without duplicates, as required by
+        the specification (Vol 3, Part B - 4.6.1 and 4.7.1), whatever order the
+        caller passed them in. Overlapping ranges are merged. Some peers (iOS
+        for instance) silently drop the attributes that are out of order from
+        their response.
+        """
+        ranges: list[tuple[int, int]] = []
+        for start, end in sorted(
+            attribute_id if isinstance(attribute_id, tuple) else (attribute_id,) * 2
+            for attribute_id in attribute_ids
+        ):
+            if ranges and start <= ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+            else:
+                ranges.append((start, end))
+        return DataElement.sequence(
+            [
+                (
+                    DataElement.unsigned_integer_16(start)
+                    if start == end
+                    else DataElement.unsigned_integer_32(start << 16 | end)
+                )
+                for start, end in ranges
+            ]
+        )
+
     async def search_attributes(
         self,
         uuids: Iterable[core.UUID],
@@ -950,18 +984,7 @@ class Client:
         service_search_pattern = DataElement.sequence(
             [DataElement.uuid(uuid) for uuid in uuids]
         )
-        attribute_id_list = DataElement.sequence(
-            [
-                (
-                    DataElement.unsigned_integer_32(
-                        attribute_id[0] << 16 | attribute_id[1]
-                    )
-                    if isinstance(attribute_id, tuple)
-                    else DataElement.unsigned_integer_16(attribute_id)
-                )
-                for attribute_id in attribute_ids
-            ]
-        )
+        attribute_id_list = self._attribute_id_list(attribute_ids)
 
         # Request and accumulate until there's no more continuation
         accumulator = b''
@@ -1018,18 +1041,7 @@ class Client:
         if self.channel is None:
             raise InvalidStateError('L2CAP not connected')
 
-        attribute_id_list = DataElement.sequence(
-            [
-                (
-                    DataElement.unsigned_integer_32(
-                        attribute_id[0] << 16 | attribute_id[1]
-                    )
-                    if isinstance(attribute_id, tuple)
-                    else DataElement.unsigned_integer_16(attribute_id)
-                )
-                for attribute_id in attribute_ids
-            ]
-        )
+        attribute_id_list = self._attribute_id_list(attribute_ids)
 
         # Request and accumulate until there's no more continuation
         accumulator = b''
