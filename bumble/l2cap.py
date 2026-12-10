@@ -887,12 +887,20 @@ class Processor:
 class EnhancedRetransmissionProcessor(Processor):
     MAX_SEQ_NUM = 64
 
+    class _TxSeqClassification(enum.Enum):
+        EXPECTED = 0
+        UNEXPECTED = 1
+        DUPLICATE = 2
+        INVALID_IGNORE = 3
+        INVALID = 4
+
     @dataclasses.dataclass
     class _PendingPdu:
         payload: bytes
         sar: InformationEnhancedControlField.SegmentationAndReassembly
         sdu_length: int = 0
         tx_seq: int = 0
+        tx_count: int = 0
 
         def to_bytes(self, req_seq: int, final: int = 0) -> bytes:
             return (
@@ -937,6 +945,7 @@ class EnhancedRetransmissionProcessor(Processor):
         self,
         channel: ClassicChannel,
         peer_tx_window_size: int = DEFAULT_TX_WINDOW_SIZE,
+        peer_max_retransmission: int = DEFAULT_MAX_RETRANSMISSION,
         peer_mps: int = L2CAP_DEFAULT_MPS,
     ):
         super().__init__(channel)
@@ -948,7 +957,10 @@ class EnhancedRetransmissionProcessor(Processor):
         self._tx_window = deque()
         self.monitor_timeout = spec.monitor_timeout
         self.retransmission_timeout = spec.retransmission_timeout
-        self.max_retransmission = spec.max_retransmission
+        # Per Core Spec Vol 3, Part A, 5.4, MaxTransmit in the peer's
+        # L2CAP_CONFIGURATION_REQ specifies the limit this endpoint shall use
+        # when transmitting to that peer (0 = infinite).
+        self.max_retransmission = peer_max_retransmission
 
     @override
     def close(self) -> None:
@@ -1016,6 +1028,14 @@ class EnhancedRetransmissionProcessor(Processor):
 
     @override
     def send_sdu(self, sdu: bytes) -> None:
+        if self.channel.peer_mtu > 0 and len(sdu) > self.channel.peer_mtu:
+            for offset in range(0, len(sdu), self.channel.peer_mtu):
+                self._enqueue_sdu(sdu[offset : offset + self.channel.peer_mtu])
+        else:
+            self._enqueue_sdu(sdu)
+        self._process_output()
+
+    def _enqueue_sdu(self, sdu: bytes) -> None:
         if len(sdu) <= self.peer_mps:
             pdu = self._PendingPdu(
                 payload=sdu,
@@ -1053,7 +1073,6 @@ class EnhancedRetransmissionProcessor(Processor):
                         sdu_length=len(sdu),
                     )
                 )
-        self._process_output()
 
     @override
     def on_pdu(self, pdu: bytes) -> None:
@@ -1066,9 +1085,54 @@ class EnhancedRetransmissionProcessor(Processor):
         elif isinstance(control_field, InformationEnhancedControlField):
             self._on_i_frame(control_field, pdu)
 
+    def _classify_tx_seq(self, tx_seq: int) -> _TxSeqClassification:
+        tx_win = self.channel.spec.tx_window_size
+        seq_offset = (tx_seq - self._last_acked_rx_seq) % self.MAX_SEQ_NUM
+        expected_offset = (
+            self._req_seq_num - self._last_acked_rx_seq
+        ) % self.MAX_SEQ_NUM
+
+        if tx_seq == self._req_seq_num:
+            if seq_offset >= tx_win:
+                return self._TxSeqClassification.INVALID
+            return self._TxSeqClassification.EXPECTED
+
+        if seq_offset < expected_offset:
+            return self._TxSeqClassification.DUPLICATE
+
+        if seq_offset >= tx_win:
+            if tx_win <= self.MAX_SEQ_NUM // 2:
+                return self._TxSeqClassification.INVALID_IGNORE
+            return self._TxSeqClassification.INVALID
+
+        return self._TxSeqClassification.UNEXPECTED
+
+    def _close_on_invalid_frame(self, reason: str) -> None:
+        logger.error("Invalid ERTM frame (%s); closing channel", reason)
+        self._in_sdu = None
+        self._in_sdu_length = 0
+        self._wait_f = False
+        self.channel._disconnect_sync()  # pylint: disable=protected-access
+
     def _on_i_frame(
         self, control_field: InformationEnhancedControlField, pdu: bytes
     ) -> None:
+        classification = self._classify_tx_seq(control_field.tx_seq)
+        if classification == self._TxSeqClassification.INVALID:
+            self._close_on_invalid_frame(
+                f"invalid tx_seq={control_field.tx_seq} "
+                f"(expected={self._req_seq_num}, last_acked={self._last_acked_rx_seq})"
+            )
+            return
+        if classification == self._TxSeqClassification.INVALID_IGNORE:
+            logger.debug(
+                "Ignoring out-of-window tx_seq=%d (expected=%d, last_acked=%d)",
+                control_field.tx_seq,
+                self._req_seq_num,
+                self._last_acked_rx_seq,
+            )
+            return
+
         was_wait_f = self._wait_f
         is_final = control_field.final != 0
         if is_final and self._wait_f:
@@ -1077,44 +1141,41 @@ class EnhancedRetransmissionProcessor(Processor):
 
         self._update_ack_seq(control_field.req_seq, process_output=False)
 
-        if control_field.tx_seq != self._req_seq_num:
-            distance_behind = (
-                self._req_seq_num - control_field.tx_seq
-            ) % self.MAX_SEQ_NUM
-            if 1 <= distance_behind <= self.channel.spec.tx_window_size:
-                # Duplicate I-frame: peer likely missed our previous ACK.
-                logger.debug(
-                    "Duplicate I-frame tx_seq=%d (expected %d), sending RR",
-                    control_field.tx_seq,
-                    self._req_seq_num,
-                )
+        if classification == self._TxSeqClassification.DUPLICATE:
+            logger.debug(
+                "Duplicate I-frame tx_seq=%d (expected %d), sending RR",
+                control_field.tx_seq,
+                self._req_seq_num,
+            )
+            self._send_s_frame(
+                supervision_function=SupervisoryEnhancedControlField.SupervisoryFunction.RR,
+                poll=0,
+                final=0,
+            )
+        elif classification == self._TxSeqClassification.UNEXPECTED:
+            # Out-of-sequence I-frame (gap detected).
+            # TODO: Optionally support SREJ-based out-of-order RX buffering.
+            logger.warning(
+                "Out-of-sequence I-frame: tx_seq=%d, expected=%d",
+                control_field.tx_seq,
+                self._req_seq_num,
+            )
+            if not self._rej_actioned:
+                self._rej_actioned = True
                 self._send_s_frame(
-                    supervision_function=SupervisoryEnhancedControlField.SupervisoryFunction.RR,
+                    supervision_function=SupervisoryEnhancedControlField.SupervisoryFunction.REJ,
                     poll=0,
                     final=0,
                 )
-            else:
-                # Out-of-sequence I-frame (gap detected).
-                # TODO: Optionally support SREJ-based out-of-order RX buffering.
-                logger.warning(
-                    "Out-of-sequence I-frame: tx_seq=%d, expected=%d",
-                    control_field.tx_seq,
-                    self._req_seq_num,
-                )
-                if not self._rej_actioned:
-                    self._rej_actioned = True
-                    self._send_s_frame(
-                        supervision_function=SupervisoryEnhancedControlField.SupervisoryFunction.REJ,
-                        poll=0,
-                        final=0,
-                    )
         else:
             self._rej_actioned = False
             self._req_seq_num = (control_field.tx_seq + 1) % self.MAX_SEQ_NUM
-            self._reassemble_sdu(control_field.sar, pdu)
+            if not self._reassemble_sdu(control_field.sar, pdu):
+                return
 
         if was_wait_f and is_final and self._tx_window and not self._remote_is_busy:
-            self._retransmit_window(final=0)
+            if not self._retransmit_window(final=0):
+                return
         self._process_output()
 
         # If sink/output didn't piggyback an I-frame ACK, send RR now.
@@ -1128,56 +1189,91 @@ class EnhancedRetransmissionProcessor(Processor):
                 final=0,
             )
 
-    def _reassemble_sdu(self, sar: int, pdu: bytes) -> None:
+    def _reassemble_sdu(self, sar: int, pdu: bytes) -> bool:
+        # Per Core Spec Vol 3, Part A, 3.3.7 steps 4-5, any SAR sequence or
+        # SDU length violation is an invalid ERTM frame and must close the
+        # channel without delivering corrupted data.
         if sar == InformationEnhancedControlField.SegmentationAndReassembly.UNSEGMENTED:
             if self._in_sdu is not None:
-                logger.warning("Received UNSEGMENTED I-frame mid-SDU, resetting")
-                self._in_sdu = None
-                self._in_sdu_length = 0
-            self.channel.on_sdu(pdu[2:])
-        elif sar == InformationEnhancedControlField.SegmentationAndReassembly.START:
+                self._close_on_invalid_frame("UNSEGMENTED I-frame received mid-SDU")
+                return False
+            payload = pdu[2:]
+            if len(payload) > self.channel.mtu:
+                self._close_on_invalid_frame(
+                    f"UNSEGMENTED SDU length {len(payload)} exceeds MTU {self.channel.mtu}"
+                )
+                return False
+            self.channel.on_sdu(payload)
+            return True
+        if sar == InformationEnhancedControlField.SegmentationAndReassembly.START:
             if len(pdu) < 4:
-                logger.warning("Truncated START I-frame (%d bytes)", len(pdu))
-                return
+                self._close_on_invalid_frame(f"truncated START I-frame ({len(pdu)}B)")
+                return False
             if self._in_sdu is not None:
-                logger.warning("Received START I-frame mid-SDU, resetting")
-            self._in_sdu_length = struct.unpack_from('<H', pdu, 2)[0]
-            self._in_sdu = bytearray(pdu[4:])
-        elif (
+                self._close_on_invalid_frame("START I-frame received mid-SDU")
+                return False
+            sdu_length = struct.unpack_from('<H', pdu, 2)[0]
+            if sdu_length > self.channel.mtu:
+                self._close_on_invalid_frame(
+                    f"START SDU length {sdu_length} exceeds MTU {self.channel.mtu}"
+                )
+                return False
+            payload = pdu[4:]
+            if len(payload) > sdu_length:
+                self._close_on_invalid_frame(
+                    f"START payload ({len(payload)}B) exceeds SDU length {sdu_length}"
+                )
+                return False
+            self._in_sdu_length = sdu_length
+            self._in_sdu = bytearray(payload)
+            return True
+        if (
             sar
             == InformationEnhancedControlField.SegmentationAndReassembly.CONTINUATION
         ):
             if self._in_sdu is None:
-                logger.warning("Received CONTINUATION I-frame without START, dropping")
-                return
-            self._in_sdu.extend(pdu[2:])
-        elif sar == InformationEnhancedControlField.SegmentationAndReassembly.END:
+                self._close_on_invalid_frame("CONTINUATION I-frame without START")
+                return False
+            payload = pdu[2:]
+            if len(self._in_sdu) + len(payload) > self._in_sdu_length:
+                self._close_on_invalid_frame(
+                    f"CONTINUATION exceeds declared SDU length {self._in_sdu_length}"
+                )
+                return False
+            self._in_sdu.extend(payload)
+            return True
+        if sar == InformationEnhancedControlField.SegmentationAndReassembly.END:
             if self._in_sdu is None:
-                logger.warning("Received END I-frame without START, dropping")
-                return
+                self._close_on_invalid_frame("END I-frame without START")
+                return False
             self._in_sdu.extend(pdu[2:])
             sdu = bytes(self._in_sdu)
             expected_len = self._in_sdu_length
             self._in_sdu = None
             self._in_sdu_length = 0
             if len(sdu) != expected_len:
-                logger.warning(
-                    "Reassembled SDU length mismatch: got %d, expected %d",
-                    len(sdu),
-                    expected_len,
+                self._close_on_invalid_frame(
+                    f"reassembled SDU length {len(sdu)} != declared {expected_len}"
                 )
+                return False
             self.channel.on_sdu(sdu)
+            return True
+        self._close_on_invalid_frame(f"unknown SAR value {sar}")
+        return False
 
     def _on_s_frame(self, control_field: SupervisoryEnhancedControlField) -> None:
         is_poll = control_field.poll != 0
         is_final = control_field.final != 0
         was_wait_f = self._wait_f
+        was_remote_busy = self._remote_is_busy
 
         # Update remote busy state before processing output (Core Spec §8.6.5).
         self._remote_is_busy = (
             control_field.supervision_function
             == SupervisoryEnhancedControlField.SupervisoryFunction.RNR
         )
+        if self._remote_is_busy:
+            self._stop_receiver_ready_poll()
 
         if is_final and self._wait_f:
             self._stop_monitor()
@@ -1193,12 +1289,8 @@ class EnhancedRetransmissionProcessor(Processor):
             retransmitted = False
             for pdu in self._tx_window:
                 if pdu.tx_seq == control_field.req_seq:
-                    self.channel.send_pdu(
-                        pdu.to_bytes(
-                            req_seq=self._req_seq_num, final=1 if is_poll else 0
-                        )
-                    )
-                    self._last_acked_rx_seq = self._req_seq_num
+                    if not self._retransmit_i_frame(pdu, final=1 if is_poll else 0):
+                        return
                     if not self._wait_f:
                         self._start_receiver_ready_poll()
                     retransmitted = True
@@ -1209,6 +1301,14 @@ class EnhancedRetransmissionProcessor(Processor):
                     poll=0,
                     final=1,
                 )
+            if (
+                was_remote_busy
+                and not self._remote_is_busy
+                and self._tx_window
+                and not self._wait_f
+                and not self._receiver_ready_poll_handle
+            ):
+                self._start_receiver_ready_poll()
             self._process_output()
         elif (
             control_field.supervision_function
@@ -1216,13 +1316,22 @@ class EnhancedRetransmissionProcessor(Processor):
         ):
             self._update_ack_seq(control_field.req_seq, process_output=False)
             if self._tx_window and not self._wait_f:
-                self._retransmit_window(final=1 if is_poll else 0)
+                if not self._retransmit_window(final=1 if is_poll else 0):
+                    return
             elif is_poll:
                 self._send_s_frame(
                     supervision_function=SupervisoryEnhancedControlField.SupervisoryFunction.RR,
                     poll=0,
                     final=1,
                 )
+            if (
+                was_remote_busy
+                and not self._remote_is_busy
+                and self._tx_window
+                and not self._wait_f
+                and not self._receiver_ready_poll_handle
+            ):
+                self._start_receiver_ready_poll()
             self._process_output()
         else:
             # RR or RNR
@@ -1234,21 +1343,44 @@ class EnhancedRetransmissionProcessor(Processor):
                     final=1,
                 )
             if was_wait_f and is_final and self._tx_window and not self._remote_is_busy:
-                self._retransmit_window(final=0)
+                if not self._retransmit_window(final=0):
+                    return
+            elif (
+                was_remote_busy
+                and not self._remote_is_busy
+                and self._tx_window
+                and not self._wait_f
+                and not self._receiver_ready_poll_handle
+            ):
+                # Core Spec §8.6.5.6 / §8.6.5.9: restart RetransTimer when
+                # RemoteBusy clears while unacknowledged frames remain.
+                self._start_receiver_ready_poll()
             self._process_output()
 
-    def _retransmit_window(self, final: int = 0) -> None:
-        if self._remote_is_busy or self._wait_f:
-            return
-        for index, pdu in enumerate(self._tx_window):
-            self.channel.send_pdu(
-                pdu.to_bytes(
-                    req_seq=self._req_seq_num, final=final if index == 0 else 0
-                )
+    def _retransmit_i_frame(self, pdu: _PendingPdu, final: int = 0) -> bool:
+        if self.max_retransmission > 0 and pdu.tx_count >= self.max_retransmission:
+            logger.error(
+                "Max retransmission (%d) exceeded for tx_seq=%d",
+                self.max_retransmission,
+                pdu.tx_seq,
             )
-            self._last_acked_rx_seq = self._req_seq_num
+            self._wait_f = False
+            self.channel._disconnect_sync()  # pylint: disable=protected-access
+            return False
+        pdu.tx_count += 1
+        self.channel.send_pdu(pdu.to_bytes(req_seq=self._req_seq_num, final=final))
+        self._last_acked_rx_seq = self._req_seq_num
+        return True
+
+    def _retransmit_window(self, final: int = 0) -> bool:
+        if self._remote_is_busy or self._wait_f:
+            return True
+        for index, pdu in enumerate(self._tx_window):
+            if not self._retransmit_i_frame(pdu, final=final if index == 0 else 0):
+                return False
         if self._tx_window:
             self._start_receiver_ready_poll()
+        return True
 
     def _process_output(self) -> None:
         if self.channel.state != ClassicChannel.State.OPEN:
@@ -1265,6 +1397,7 @@ class EnhancedRetransmissionProcessor(Processor):
 
     def _send_i_frame(self, pdu: _PendingPdu) -> None:
         pdu.tx_seq = self._get_next_tx_seq()
+        pdu.tx_count = 1
         self._tx_window.append(pdu)
         if not self._receiver_ready_poll_handle:
             self._start_receiver_ready_poll()
@@ -1594,7 +1727,7 @@ class ClassicChannel(utils.EventEmitter):
         unacceptable_options = list[tuple[int, bytes]]()
         new_mode = TransmissionMode.BASIC
         peer_fcs_enabled: bool | None = None
-        peer_rfc_params: tuple[int, int, int, int] | None = None
+        peer_rfc_params: tuple[int, int, int, int, int] | None = None
 
         for raw_type, option_value in options:
             is_hint = bool(raw_type & 0x80)
@@ -1702,6 +1835,7 @@ class ClassicChannel(utils.EventEmitter):
                         )
                         peer_rfc_params = (
                             peer_tx_window_size,
+                            peer_max_retransmission,
                             reply_retransmission_timeout,
                             reply_monitor_timeout,
                             peer_mps,
@@ -1786,6 +1920,7 @@ class ClassicChannel(utils.EventEmitter):
                 assert peer_rfc_params is not None
                 (
                     peer_tx_window_size,
+                    peer_max_retransmission,
                     reply_retransmission_timeout,
                     reply_monitor_timeout,
                     peer_mps,
@@ -1794,6 +1929,7 @@ class ClassicChannel(utils.EventEmitter):
                     self,
                     mode=new_mode,
                     peer_tx_window_size=peer_tx_window_size,
+                    peer_max_retransmission=peer_max_retransmission,
                     peer_monitor_timeout=reply_monitor_timeout,
                     peer_retransmission_timeout=reply_retransmission_timeout,
                     peer_mps=peer_mps,
@@ -3436,6 +3572,7 @@ class ChannelManager:
         channel: ClassicChannel,
         mode: TransmissionMode,
         peer_tx_window_size: int,
+        peer_max_retransmission: int,
         peer_retransmission_timeout: int,
         peer_monitor_timeout: int,
         peer_mps: int,
@@ -3445,6 +3582,6 @@ class ChannelManager:
             return Processor(channel)
         elif mode == TransmissionMode.ENHANCED_RETRANSMISSION:
             return EnhancedRetransmissionProcessor(
-                channel, peer_tx_window_size, peer_mps
+                channel, peer_tx_window_size, peer_max_retransmission, peer_mps
             )
         raise InvalidArgumentError(f"Mode {mode.name} is not implemented")

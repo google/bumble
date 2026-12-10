@@ -631,8 +631,25 @@ async def test_enhanced_retransmission_recovery_on_drop_and_rej_and_rnr():
     client_channel.write(b'hello-poll-recovery')
     assert await asyncio.wait_for(received.get(), timeout=2.0) == b'hello-poll-recovery'
 
-    # 2) Drop tx_seq=1 while tx_seq=2 arrives -> REJ triggers retransmission of 1 & 2.
+    # 2) Drop tx_seq=1 while tx_seq=2 arrives -> REJ must be emitted (even with
+    # default TxWindow=63) and trigger retransmission of 1 & 2.
     dropped_seq1 = False
+    server_rej_frames: list[l2cap.SupervisoryEnhancedControlField] = []
+    original_server_send_pdu = server_channel.send_pdu
+
+    def spy_server_send_pdu(pdu):
+        raw = bytes(pdu)
+        if (raw[0] & 0x01) == 1:
+            field = l2cap.EnhancedControlField.from_bytes(raw)
+            if (
+                isinstance(field, l2cap.SupervisoryEnhancedControlField)
+                and field.supervision_function
+                == l2cap.ControlField.SupervisoryFunction.REJ
+            ):
+                server_rej_frames.append(field)
+        original_server_send_pdu(pdu)
+
+    server_channel.send_pdu = spy_server_send_pdu
 
     def drop_seq1_once(pdu: bytes) -> None:
         nonlocal dropped_seq1
@@ -646,6 +663,8 @@ async def test_enhanced_retransmission_recovery_on_drop_and_rej_and_rnr():
     client_channel.write(b'msg-2')
     assert await asyncio.wait_for(received.get(), timeout=2.0) == b'msg-1'
     assert await asyncio.wait_for(received.get(), timeout=2.0) == b'msg-2'
+    assert any(f.req_seq == 1 for f in server_rej_frames)
+    server_channel.send_pdu = original_server_send_pdu
 
     # 3) RNR pauses client TX, RR resumes it immediately.
     # Drain any in-flight RR from step 2 before injecting RNR.
@@ -708,6 +727,300 @@ async def test_enhanced_retransmission_recovery_on_drop_and_rej_and_rnr():
     assert isinstance(client_channel.processor, l2cap.EnhancedRetransmissionProcessor)
     assert client_channel.processor._monitor_handle is None
     assert client_channel.processor._receiver_ready_poll_handle is None
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_enhanced_retransmission_remote_busy_clear_restarts_timer():
+    """Verify RemoteBusy -> FALSE restarts RetransTimer with unacked frames."""
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    server_channels = asyncio.Queue[l2cap.ClassicChannel]()
+    server = devices.devices[1].create_l2cap_server(
+        spec=l2cap.ClassicChannelSpec(
+            mode=l2cap.TransmissionMode.ENHANCED_RETRANSMISSION,
+            retransmission_timeout=0.05,
+            monitor_timeout=0.1,
+            max_retransmission=3,
+        ),
+        handler=server_channels.put_nowait,
+    )
+    client_channel = await devices.connections[0].create_l2cap_channel(
+        spec=l2cap.ClassicChannelSpec(
+            server.psm,
+            mode=l2cap.TransmissionMode.ENHANCED_RETRANSMISSION,
+            retransmission_timeout=0.05,
+            monitor_timeout=0.1,
+            max_retransmission=3,
+        )
+    )
+    server_channel = await server_channels.get()
+
+    received = asyncio.Queue[bytes]()
+    server_channel.sink = received.put_nowait
+    original_server_on_pdu = server_channel.on_pdu
+
+    # Peer drops initial I-frame while busy and replies RNR(F=1) to our poll.
+    server_channel.on_pdu = lambda _pdu: None
+    client_channel.write(b'stuck-while-busy')
+    await async_barrier()
+
+    # Simulate peer entering RNR, then answering Poll with RNR(F=1).
+    client_channel.on_pdu(
+        bytes(
+            l2cap.SupervisoryEnhancedControlField(
+                supervision_function=l2cap.ControlField.SupervisoryFunction.RNR,
+                poll=0,
+                final=0,
+                req_seq=0,
+            )
+        )
+    )
+    client_channel.on_pdu(
+        bytes(
+            l2cap.SupervisoryEnhancedControlField(
+                supervision_function=l2cap.ControlField.SupervisoryFunction.RNR,
+                poll=0,
+                final=1,
+                req_seq=0,
+            )
+        )
+    )
+    assert isinstance(client_channel.processor, l2cap.EnhancedRetransmissionProcessor)
+    assert client_channel.processor._receiver_ready_poll_handle is None
+    assert client_channel.processor._monitor_handle is None
+
+    # Now peer clears busy with RR(P=1, ReqSeq=0) and client issues NO new write().
+    server_channel.on_pdu = original_server_on_pdu
+    client_channel.on_pdu(
+        bytes(
+            l2cap.SupervisoryEnhancedControlField(
+                supervision_function=l2cap.ControlField.SupervisoryFunction.RR,
+                poll=1,
+                final=0,
+                req_seq=0,
+            )
+        )
+    )
+    assert client_channel.processor._receiver_ready_poll_handle is not None
+
+    # RetransTimer must fire, poll peer, and retransmit the unacked I-frame.
+    assert await asyncio.wait_for(received.get(), timeout=2.0) == b'stuck-while-busy'
+    await client_channel.disconnect()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_enhanced_retransmission_max_transmit_from_peer_and_per_iframe():
+    """Verify MaxTransmit comes from peer's REQ and bounds per-I-frame retries."""
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    server_channels = asyncio.Queue[l2cap.ClassicChannel]()
+    # Peer advertises MaxTransmit=2; client advertises 5. Client's TX limit
+    # must use peer's value (2) per Core Spec Vol 3, Part A, 5.4.
+    server = devices.devices[1].create_l2cap_server(
+        spec=l2cap.ClassicChannelSpec(
+            mode=l2cap.TransmissionMode.ENHANCED_RETRANSMISSION,
+            max_retransmission=2,
+            retransmission_timeout=0.5,
+            monitor_timeout=0.5,
+        ),
+        handler=server_channels.put_nowait,
+    )
+    client_channel = await devices.connections[0].create_l2cap_channel(
+        spec=l2cap.ClassicChannelSpec(
+            server.psm,
+            mode=l2cap.TransmissionMode.ENHANCED_RETRANSMISSION,
+            max_retransmission=5,
+            retransmission_timeout=0.5,
+            monitor_timeout=0.5,
+        )
+    )
+    server_channel = await server_channels.get()
+    assert isinstance(client_channel.processor, l2cap.EnhancedRetransmissionProcessor)
+    assert client_channel.processor.max_retransmission == 2
+
+    closed = asyncio.Event()
+    client_channel.once(client_channel.EVENT_CLOSE, closed.set)
+
+    # Drop frames on server so frame 0 stays unacknowledged.
+    server_channel.on_pdu = lambda _pdu: None
+    client_channel.write(b'retry-me')  # tx_count = 1
+    await async_barrier()
+
+    # First REJ(0) triggers retransmission (tx_count = 2).
+    client_channel.on_pdu(
+        bytes(
+            l2cap.SupervisoryEnhancedControlField(
+                supervision_function=l2cap.ControlField.SupervisoryFunction.REJ,
+                req_seq=0,
+            )
+        )
+    )
+    assert client_channel.state == l2cap.ClassicChannel.State.OPEN
+
+    # Second REJ(0) exceeds MaxTransmit=2 -> channel must disconnect.
+    client_channel.on_pdu(
+        bytes(
+            l2cap.SupervisoryEnhancedControlField(
+                supervision_function=l2cap.ControlField.SupervisoryFunction.REJ,
+                req_seq=0,
+            )
+        )
+    )
+    await asyncio.wait_for(closed.wait(), timeout=2.0)
+    assert client_channel.state == l2cap.ClassicChannel.State.CLOSED
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'frames',
+    [
+        # 1) END length shorter than declared SDU length
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.START,
+                )
+            )
+            + (10).to_bytes(2, 'little')
+            + b'1234',
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=1,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.END,
+                )
+            )
+            + b'56',
+        ],
+        # 2) START declared SDU length exceeds local MTU (64)
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.START,
+                )
+            )
+            + (65).to_bytes(2, 'little')
+            + b'abcd',
+        ],
+        # 3) Truncated START (< 4 bytes)
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.START,
+                )
+            )
+            + b'\x01',
+        ],
+        # 4) CONTINUATION without START
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.CONTINUATION,
+                )
+            )
+            + b'orphan',
+        ],
+        # 5) END without START
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.END,
+                )
+            )
+            + b'orphan',
+        ],
+        # 6) UNSEGMENTED received mid-SDU
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.START,
+                )
+            )
+            + (10).to_bytes(2, 'little')
+            + b'1234',
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=1,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.UNSEGMENTED,
+                )
+            )
+            + b'bad',
+        ],
+        # 7) CONTINUATION overflows declared SDU length
+        [
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=0,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.START,
+                )
+            )
+            + (5).to_bytes(2, 'little')
+            + b'123',
+            bytes(
+                l2cap.InformationEnhancedControlField(
+                    tx_seq=1,
+                    req_seq=0,
+                    sar=l2cap.ControlField.SegmentationAndReassembly.CONTINUATION,
+                )
+            )
+            + b'456',
+        ],
+    ],
+)
+async def test_enhanced_retransmission_invalid_sar_closes_channel(frames):
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    server_channels = asyncio.Queue[l2cap.ClassicChannel]()
+    server = devices.devices[1].create_l2cap_server(
+        spec=l2cap.ClassicChannelSpec(
+            mode=l2cap.TransmissionMode.ENHANCED_RETRANSMISSION,
+            mtu=64,
+            mps=64,
+        ),
+        handler=server_channels.put_nowait,
+    )
+    client_channel = await devices.connections[0].create_l2cap_channel(
+        spec=l2cap.ClassicChannelSpec(
+            server.psm,
+            mode=l2cap.TransmissionMode.ENHANCED_RETRANSMISSION,
+            mtu=64,
+            mps=64,
+        )
+    )
+    server_channel = await server_channels.get()
+
+    delivered: list[bytes] = []
+    server_channel.sink = delivered.append
+    closed = asyncio.Event()
+    server_channel.once(server_channel.EVENT_CLOSE, closed.set)
+
+    for frame in frames:
+        server_channel.on_pdu(frame)
+
+    await asyncio.wait_for(closed.wait(), timeout=2.0)
+    assert not delivered
+    assert server_channel.state == l2cap.ClassicChannel.State.CLOSED
+    assert client_channel.state == l2cap.ClassicChannel.State.CLOSED
 
 
 # -----------------------------------------------------------------------------
