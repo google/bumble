@@ -78,6 +78,10 @@ def _bearer_id(bearer: att.Bearer) -> str:
         return f'[0x{bearer.handle:04X}]'
 
 
+def _client_connection(bearer: att.Bearer) -> Connection:
+    return bearer.connection if att.is_enhanced_bearer(bearer) else bearer
+
+
 # -----------------------------------------------------------------------------
 # GATT Server
 # -----------------------------------------------------------------------------
@@ -565,7 +569,7 @@ class Server(utils.EventEmitter):
         # A single EATT bearer may close while other ATT bearers remain alive.
         # The client's prepare queue is cleared when the ACL connection closes.
         if not att.is_enhanced_bearer(bearer):
-            self.prepared_writes.pop(bearer, None)
+            self.prepared_writes.pop(_client_connection(bearer), None)
 
     def on_gatt_pdu(self, bearer: att.Bearer, att_pdu: att.ATT_PDU) -> None:
         logger.debug(f'GATT Request to server: {_bearer_id(bearer)} {att_pdu}')
@@ -1180,8 +1184,7 @@ class Server(utils.EventEmitter):
             return
 
         # Queue the partial value, to be committed on Execute Write Request
-        connection = bearer.connection if att.is_enhanced_bearer(bearer) else bearer
-        queue = self.prepared_writes.setdefault(connection, [])
+        queue = self.prepared_writes.setdefault(_client_connection(bearer), [])
         if len(queue) >= GATT_SERVER_MAX_PREPARED_WRITES:
             self.send_response(
                 bearer,
@@ -1218,8 +1221,7 @@ class Server(utils.EventEmitter):
         See Bluetooth spec Vol 3, Part F - 3.4.6.3 Execute Write Request
         '''
 
-        connection = bearer.connection if att.is_enhanced_bearer(bearer) else bearer
-        queue = self.prepared_writes.pop(connection, [])
+        queue = self.prepared_writes.pop(_client_connection(bearer), [])
 
         # flags == 0x00 means cancel all prepared writes
         if request.flags == 0:
