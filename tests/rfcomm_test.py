@@ -16,12 +16,15 @@
 # Imports
 # -----------------------------------------------------------------------------
 import asyncio
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
 from bumble import core
 from bumble.rfcomm import (
     DLC,
+    Multiplexer,
     RFCOMM_PSM,
     Client,
     RFCOMM_Frame,
@@ -58,6 +61,60 @@ def test_frames():
     data = bytes.fromhex('033f011c')
     frame = RFCOMM_Frame.from_bytes(data)
     basic_frame_check(frame)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize('data', [b'', ''])
+async def test_empty_write_does_not_block_drain(data: bytes | str) -> None:
+    multiplexer = cast(
+        Multiplexer,
+        SimpleNamespace(
+            role=Multiplexer.Role.INITIATOR,
+            l2cap_channel=SimpleNamespace(peer_mtu=100),
+        ),
+    )
+    dlc = DLC(
+        multiplexer,
+        dlci=2,
+        tx_max_frame_size=100,
+        tx_initial_credits=0,
+        rx_max_frame_size=100,
+        rx_initial_credits=7,
+    )
+    # Model a DLC after its initial receive credits have been replenished.
+    dlc.rx_credits = dlc.rx_max_credits
+
+    dlc.write(data)
+
+    assert dlc.drained.is_set()
+    await dlc.drain()
+
+
+# -----------------------------------------------------------------------------
+def test_empty_write_preserves_pending_drain() -> None:
+    multiplexer = cast(
+        Multiplexer,
+        SimpleNamespace(
+            role=Multiplexer.Role.INITIATOR,
+            l2cap_channel=SimpleNamespace(peer_mtu=100),
+        ),
+    )
+    dlc = DLC(
+        multiplexer,
+        dlci=2,
+        tx_max_frame_size=100,
+        tx_initial_credits=0,
+        rx_max_frame_size=100,
+        rx_initial_credits=7,
+    )
+    dlc.rx_credits = dlc.rx_max_credits
+    dlc.write(b'pending')
+
+    dlc.write(b'')
+
+    assert dlc.tx_buffer == b'pending'
+    assert not dlc.drained.is_set()
 
 
 # -----------------------------------------------------------------------------
