@@ -720,6 +720,9 @@ class DLC(utils.EventEmitter):
             else:
                 raise InvalidArgumentError('write only accept bytes or strings')
 
+        if not data:
+            return
+
         self.tx_buffer += data
         self.drained.clear()
         self.process_tx()
