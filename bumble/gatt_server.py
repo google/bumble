@@ -49,7 +49,7 @@ from bumble.gatt import (
 )
 
 if TYPE_CHECKING:
-    from bumble.device import Device
+    from bumble.device import Connection, Device
 
 # -----------------------------------------------------------------------------
 # Logging
@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 # -----------------------------------------------------------------------------
 # Constants
 # -----------------------------------------------------------------------------
-GATT_SERVER_MAX_PREPARED_WRITES = 64  # Max queued Prepare Write Requests per bearer
+GATT_SERVER_MAX_PREPARED_WRITES = 64  # Max queued Prepare Write Requests per client
 GATT_SERVER_DEFAULT_MAX_MTU = 517
 
 
@@ -105,8 +105,8 @@ class Server(utils.EventEmitter):
         )  # Map of subscriber states by connection handle and attribute handle
         self.indication_semaphores = defaultdict(lambda: asyncio.Semaphore(1))
         self.pending_confirmations = defaultdict(lambda: None)
-        # Queued prepared writes, per bearer
-        self.prepared_writes: dict[att.Bearer, list[tuple[int, int, bytes]]] = {}
+        # ATT keeps one prepare queue per client, shared by all its bearers.
+        self.prepared_writes: dict[Connection, list[tuple[int, int, bytes]]] = {}
 
     def __str__(self) -> str:
         return "\n".join(map(str, self.attributes))
@@ -562,7 +562,10 @@ class Server(utils.EventEmitter):
         self.subscribers.pop(bearer, None)
         self.indication_semaphores.pop(bearer, None)
         self.pending_confirmations.pop(bearer, None)
-        self.prepared_writes.pop(bearer, None)
+        # A single EATT bearer may close while other ATT bearers remain alive.
+        # The client's prepare queue is cleared when the ACL connection closes.
+        if not att.is_enhanced_bearer(bearer):
+            self.prepared_writes.pop(bearer, None)
 
     def on_gatt_pdu(self, bearer: att.Bearer, att_pdu: att.ATT_PDU) -> None:
         logger.debug(f'GATT Request to server: {_bearer_id(bearer)} {att_pdu}')
@@ -1177,7 +1180,8 @@ class Server(utils.EventEmitter):
             return
 
         # Queue the partial value, to be committed on Execute Write Request
-        queue = self.prepared_writes.setdefault(bearer, [])
+        connection = bearer.connection if att.is_enhanced_bearer(bearer) else bearer
+        queue = self.prepared_writes.setdefault(connection, [])
         if len(queue) >= GATT_SERVER_MAX_PREPARED_WRITES:
             self.send_response(
                 bearer,
@@ -1214,7 +1218,8 @@ class Server(utils.EventEmitter):
         See Bluetooth spec Vol 3, Part F - 3.4.6.3 Execute Write Request
         '''
 
-        queue = self.prepared_writes.pop(bearer, [])
+        connection = bearer.connection if att.is_enhanced_bearer(bearer) else bearer
+        queue = self.prepared_writes.pop(connection, [])
 
         # flags == 0x00 means cancel all prepared writes
         if request.flags == 0:
