@@ -473,6 +473,39 @@ async def test_extended_advertising_connection(own_address_type):
 
 
 # -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reconfigure', [False, True])
+async def test_pair_with_distinct_advertising_sets(reconfigure):
+    devices = TwoDevices()
+    central, peripheral = devices
+    for device in devices:
+        await device.power_on()
+
+    addresses = [Address('C0:00:00:00:00:01'), Address('C0:00:00:00:00:02')]
+    identities = []
+    for address in addresses:
+        advertising_set = await peripheral.create_advertising_set(
+            advertising_parameters=AdvertisingParameters(
+                primary_advertising_interval_min=1.0
+            ),
+            random_address=None if reconfigure else address,
+            auto_start=False,
+        )
+        if reconfigure:
+            await advertising_set.set_random_address(address)
+        await advertising_set.start()
+        connection = await asyncio.wait_for(central.connect(address), 1)
+        await asyncio.wait_for(connection.pair(), 2)
+        identities.append(connection.peer_address)
+        await connection.disconnect()
+        await async_barrier()
+
+    assert identities == addresses
+    for address in addresses:
+        assert await central.keystore.get(str(address)) is not None
+
+
+# -----------------------------------------------------------------------------
 @pytest.mark.parametrize(
     'own_address_type',
     (OwnAddressType.PUBLIC, OwnAddressType.RANDOM),
