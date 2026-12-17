@@ -106,6 +106,14 @@ async def open_hci_socket_transport(spec: str | None) -> Transport:
                 except BlockingIOError:
                     logger.debug('recv would block')
                     break
+                except OSError as error:
+                    # The controller is gone (unplugged, or reset by the kernel
+                    # after a command timeout): stop reading and report the
+                    # transport as lost.
+                    logger.warning(f'HCI socket read failed: {error}')
+                    self.close()
+                    self.on_transport_lost()
+                    break
 
         def close(self):
             asyncio.get_running_loop().remove_reader(self.socket.fileno())
