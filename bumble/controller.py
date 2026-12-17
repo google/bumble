@@ -116,6 +116,7 @@ class LegacyAdvertiser:
                 ll.AdvInd(
                     advertiser_address=self.address,
                     data=self.advertising_data,
+                    scan_response_data=self.scan_response_data,
                 )
             )
 
@@ -180,6 +181,7 @@ class AdvertisingSet:
                 ll.AdvExtInd(
                     advertiser_address=address,
                     data=bytes(self.data),
+                    scan_response_data=bytes(self.scan_response_data),
                     sid=sid,
                     periodic_advertising_data=(
                         bytes(self.periodic_advertising_data)
@@ -1231,7 +1233,7 @@ class Controller:
                         direct_address.address_type if direct_address else 0
                     ),
                     direct_address=direct_address or hci.Address.ANY,
-                    data=pdu.data,
+                    data=pdu.scan_response_data,
                 )
                 self.send_hci_packet(
                     hci.HCI_LE_Extended_Advertising_Report_Event([ext_report])
@@ -1249,7 +1251,7 @@ class Controller:
                     event_type=hci.HCI_LE_Advertising_Report_Event.EventType.SCAN_RSP,
                     address_type=pdu.advertiser_address.address_type,
                     address=pdu.advertiser_address,
-                    data=pdu.data,
+                    data=pdu.scan_response_data,
                     rssi=-50,
                 )
                 self.send_hci_packet(hci.HCI_LE_Advertising_Report_Event([report]))
