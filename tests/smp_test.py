@@ -22,9 +22,9 @@ from unittest import mock
 import pytest
 
 from bumble import crypto, pairing, smp
-from bumble.core import AdvertisingData
+from bumble.core import AdvertisingData, PhysicalTransport
 from bumble.device import Device, DeviceConfiguration
-from bumble.hci import Address
+from bumble.hci import Address, Role
 from bumble.pairing import LeRole, OobData, OobSharedData
 
 
@@ -153,7 +153,18 @@ async def test_send_identity_address_command(
     device.public_address = public_address
     device.static_address = random_address
     pairing_config = pairing.PairingConfig(identity_address_type=identity_address_type)
-    session = smp.Session(device.smp_manager, mock.MagicMock(), pairing_config, True)
+    # An explicit identity selection takes precedence over a set-specific address.
+    connection = mock.MagicMock(
+        transport=PhysicalTransport.LE,
+        role=Role.PERIPHERAL,
+        self_address=(
+            random_address
+            if identity_address_type is None
+            else Address("C0:00:00:00:00:01")
+        ),
+        self_resolvable_address=None,
+    )
+    session = smp.Session(device.smp_manager, connection, pairing_config, False)
 
     with mock.patch.object(session, 'send_command') as mock_method:
         session.send_identity_address_command()
@@ -161,6 +172,33 @@ async def test_send_identity_address_command(
     actual_command = mock_method.call_args.args[0]
     assert actual_command.addr_type == expected_identity_address.address_type
     assert actual_command.bd_addr == expected_identity_address
+
+
+@pytest.mark.parametrize(
+    'role, local_address',
+    [
+        (Role.PERIPHERAL, Address("40:00:00:00:00:01")),  # Resolvable private
+        (Role.PERIPHERAL, Address("00:00:00:00:00:01")),  # Non-resolvable private
+        (Role.CENTRAL, Address("C0:00:00:00:00:01")),
+    ],
+)
+@pytest.mark.asyncio
+async def test_default_identity_keeps_public_address(role, local_address):
+    device = Device()
+    device.public_address = Address("00:11:22:33:44:55", Address.PUBLIC_DEVICE_ADDRESS)
+    connection = mock.MagicMock(
+        transport=PhysicalTransport.LE,
+        role=role,
+        self_address=local_address,
+        self_resolvable_address=None,
+    )
+    session = smp.Session(
+        device.smp_manager, connection, pairing.PairingConfig(), role == Role.CENTRAL
+    )
+    with mock.patch.object(session, 'send_command') as send:
+        session.send_identity_address_command()
+
+    assert send.call_args.args[0].bd_addr == device.public_address
 
 
 @pytest.mark.asyncio

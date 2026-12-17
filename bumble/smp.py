@@ -1042,15 +1042,19 @@ class Session:
             identity_address = self.manager.device.public_address
         elif self.pairing_config.identity_address_type == Address.RANDOM_DEVICE_ADDRESS:
             identity_address = self.manager.device.static_address
+        elif (
+            self.connection.transport == PhysicalTransport.LE
+            and self.connection.role == Role.PERIPHERAL
+            and self.connection.self_address.is_static
+            and self.connection.self_address != self.manager.device.static_address
+        ):
+            # A set advertising under its own static address needs a distinct
+            # identity so the central can bond with each set independently.
+            identity_address = self.connection.self_address
+        elif self.manager.device.public_address != Address.ANY:
+            identity_address = self.manager.device.public_address
         else:
-            # No identity address type set. If the controller has a public address, it
-            # will be more responsible to be the identity address.
-            if self.manager.device.public_address != Address.ANY:
-                logger.debug("No identity address type set, using PUBLIC")
-                identity_address = self.manager.device.public_address
-            else:
-                logger.debug("No identity address type set, using RANDOM")
-                identity_address = self.manager.device.static_address
+            identity_address = self.manager.device.static_address
         self.send_command(
             SMP_Identity_Address_Information_Command(
                 addr_type=identity_address.address_type,

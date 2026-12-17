@@ -730,12 +730,14 @@ class AdvertisingSet(utils.EventEmitter):
         self.periodic_advertising_data = advertising_data
 
     async def set_random_address(self, random_address: hci.Address) -> None:
+        random_address = random_address or self.device.random_address
         await self.device.send_sync_command(
             hci.HCI_LE_Set_Advertising_Set_Random_Address_Command(
                 advertising_handle=self.advertising_handle,
-                random_address=(random_address or self.device.random_address),
+                random_address=random_address,
             )
         )
+        self.random_address = random_address
 
     async def start(
         self, duration: float = 0.0, max_advertising_events: int = 0
