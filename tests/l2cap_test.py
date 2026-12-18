@@ -20,7 +20,8 @@ import itertools
 import logging
 import os
 import random
-from collections.abc import Sequence
+import tracemalloc
+from collections.abc import Callable, Sequence
 from unittest import mock
 
 import pytest
@@ -1244,6 +1245,115 @@ async def test_invalid_sdu_length(sdu_length: int, payload_length: int):
     server_channel.sink.assert_not_called()
     assert server_channel.in_sdu is None
     assert client.state == l2cap.LeCreditBasedChannel.State.DISCONNECTED
+
+
+# -----------------------------------------------------------------------------
+def _le_coc_channel(
+    peer_mtu: int, peer_mps: int, on_pdu: Callable[[bytes], None]
+) -> l2cap.LeCreditBasedChannel:
+    manager = mock.Mock()
+    manager.send_pdu = lambda _connection, _cid, pdu: on_pdu(bytes(pdu))
+    return l2cap.LeCreditBasedChannel(
+        manager=manager,
+        connection=mock.Mock(),
+        psm=0x80,
+        source_cid=0x40,
+        destination_cid=0x41,
+        mtu=2048,
+        mps=2048,
+        credits=0,
+        peer_mtu=peer_mtu,
+        peer_mps=peer_mps,
+        peer_credits=100,
+        connected=True,
+    )
+
+
+# -----------------------------------------------------------------------------
+def _le_coc_payload(pdus: list[bytes], peer_mtu: int, peer_mps: int) -> bytes:
+    payload = b''
+    pdu_iterator = iter(pdus)
+    for pdu in pdu_iterator:
+        assert 0 < len(pdu) <= peer_mps
+        sdu = pdu
+        while len(sdu) < 2 or len(sdu) < 2 + int.from_bytes(sdu[:2], 'little'):
+            sdu += next(pdu_iterator)
+        assert 0 < len(sdu) - 2 <= peer_mtu
+        assert len(sdu) == 2 + int.from_bytes(sdu[:2], 'little')
+        payload += sdu[2:]
+    return payload
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "peer_mtu, peer_mps", ((23, 23), (100, 30), (256, 256), (2048, 247))
+)
+def test_le_coc_write_segmentation(peer_mtu: int, peer_mps: int):
+    pdus: list[bytes] = []
+    channel = _le_coc_channel(peer_mtu, peer_mps, pdus.append)
+    writes = [
+        bytes([i % 251 for i in range(n)]) for n in (1, 22, 23, 24, 1000, 5000, 3)
+    ]
+    for data in writes:
+        channel.write(data)
+    # Grant credits one at a time, so that sending stops and resumes in the
+    # middle of SDUs and of written buffers
+    while not channel.drained.is_set():
+        channel.on_credits(1)
+
+    assert _le_coc_payload(pdus, peer_mtu, peer_mps) == b''.join(writes)
+
+
+# -----------------------------------------------------------------------------
+def test_le_coc_write_after_flush():
+    pdus: list[bytes] = []
+    channel = _le_coc_channel(23, 23, pdus.append)
+    channel.write(bytes(1000))
+    channel.on_credits(3)
+    channel.flush_output()
+    pdus.clear()
+
+    # Data written after a flush must be sent from its start
+    channel.write(b'hello')
+    channel.on_credits(1)
+    assert pdus == [b'\x05\x00hello']
+
+
+# -----------------------------------------------------------------------------
+def test_le_coc_write_mutable_buffer():
+    pdus: list[bytes] = []
+    channel = _le_coc_channel(23, 23, pdus.append)
+    data = bytearray(b'A' * 100)
+    channel.write(data)
+
+    # Changing the buffer after write() must not change what is sent
+    data[:] = b'B' * 100
+    channel.on_credits(1000)
+    assert _le_coc_payload(pdus, 23, 23) == b'A' * 100
+
+
+# -----------------------------------------------------------------------------
+def test_le_coc_large_write_memory():
+    sent = 0
+
+    def on_pdu(pdu: bytes) -> None:
+        nonlocal sent
+        sent += len(pdu)
+
+    channel = _le_coc_channel(256, 256, on_pdu)
+    data = bytes(1_000_000)
+    channel.write(data)
+
+    # Sending must not copy what remains of the written data for each SDU
+    tracemalloc.start()
+    try:
+        while not channel.drained.is_set():
+            channel.on_credits(100)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert sent > len(data)
+    assert peak < len(data) // 10
 
 
 # -----------------------------------------------------------------------------
