@@ -2145,6 +2145,7 @@ class LeCreditBasedChannel(utils.EventEmitter):
         self.in_sdu = None
         self.in_sdu_length = 0
         self.out_queue = deque()
+        self.out_queue_offset = 0
         self.out_sdu = None
         self.sink = None
         self.connected = False
@@ -2407,6 +2408,7 @@ class LeCreditBasedChannel(utils.EventEmitter):
 
     def flush_output(self) -> None:
         self.out_queue.clear()
+        self.out_queue_offset = 0
         self.out_sdu = None
 
     def process_output(self) -> None:
@@ -2432,13 +2434,17 @@ class LeCreditBasedChannel(utils.EventEmitter):
                 )
                 payload = b''
                 while self.out_queue and len(payload) < self.peer_mtu:
-                    # We can add more data to the payload
-                    chunk = self.out_queue[0][: self.peer_mtu - len(payload)]
+                    # We can add more data to the payload. Keep an offset into the
+                    # buffer instead of copying what is left of it for each SDU.
+                    buffer = self.out_queue[0]
+                    start = self.out_queue_offset
+                    chunk = buffer[start : start + self.peer_mtu - len(payload)]
                     payload += chunk
-                    self.out_queue[0] = self.out_queue[0][len(chunk) :]
-                    if len(self.out_queue[0]) == 0:
+                    self.out_queue_offset += len(chunk)
+                    if self.out_queue_offset >= len(buffer):
                         # We consumed the entire buffer, remove it
                         self.out_queue.popleft()
+                        self.out_queue_offset = 0
                         logger.debug(
                             f'packet completed, {len(self.out_queue)} left in queue'
                         )
@@ -2457,7 +2463,10 @@ class LeCreditBasedChannel(utils.EventEmitter):
             logger.warning('not connected, dropping data')
             return
 
-        # Queue the data
+        # Queue the data, copying buffers that are not bytes since they could
+        # change before they are sent
+        if not isinstance(data, bytes):
+            data = bytes(memoryview(data))
         self.out_queue.append(data)
         self.drained.clear()
         logger.debug(
