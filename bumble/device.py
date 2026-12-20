@@ -24,6 +24,7 @@ import functools
 import itertools
 import json
 import logging
+import math
 import secrets
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, closing
@@ -4085,6 +4086,56 @@ class Device(utils.CompositeEventEmitter):
 
         assert isinstance(peer_address, hci.Address)
 
+        # Page until `timeout` runs out, or forever without one, starting a new page
+        # each time the controller's page timeout ends one without an answer.
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        previous_page_timeout = None
+        if timeout is not None:
+            previous_page_timeout = await self._set_page_timeout(timeout)
+        try:
+            while True:
+                remaining = None
+                if deadline is not None:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise core.TimeoutError()
+                try:
+                    return await self._connect_classic_once(peer_address, remaining)
+                except core.ConnectionError as error:
+                    if error.error_code != hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR:
+                        raise
+                    logger.debug(f'page timeout connecting to {peer_address}, retrying')
+        finally:
+            if previous_page_timeout is not None:
+                await self.send_sync_command(
+                    hci.HCI_Write_Page_Timeout_Command(
+                        page_timeout=previous_page_timeout
+                    )
+                )
+
+    async def _set_page_timeout(self, timeout: float) -> int | None:
+        '''
+        Set the controller's page timeout a little longer than `timeout` seconds, so
+        that the timeout rather than the controller ends a page that fits in the
+        range of the page timeout (40.96 s at most). Return the previous page
+        timeout, or None if it can't be read.
+        '''
+        try:
+            response = await self.send_sync_command(hci.HCI_Read_Page_Timeout_Command())
+            previous_page_timeout: int | None = response.page_timeout
+        except hci.HCI_Error:
+            previous_page_timeout = None
+        # Page timeouts are in 0.625 ms slots; add 100 ms (160 slots) of margin.
+        page_timeout = min(max(math.ceil(timeout / 0.000625) + 160, 0x0001), 0xFFFF)
+        await self.send_sync_command(
+            hci.HCI_Write_Page_Timeout_Command(page_timeout=page_timeout)
+        )
+        return previous_page_timeout
+
+    async def _connect_classic_once(
+        self, peer_address: hci.Address, timeout: float | None
+    ) -> Connection:
         def on_connection(connection):
             if (
                 # match BR/EDR connection event against peer address
@@ -4143,9 +4194,14 @@ class Device(utils.CompositeEventEmitter):
                     asyncio.shield(pending_connection), timeout
                 )
             except TimeoutError:
-                await self.send_sync_command(
-                    hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
-                )
+                try:
+                    await self.send_sync_command(
+                        hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
+                    )
+                except hci.HCI_Error as error:
+                    # The page ended on its own just before the cancel, so the
+                    # Connection Complete event is already on its way.
+                    logger.debug(f'connection cancel not needed: {error}')
 
                 try:
                     return await utils.cancel_on_event(
