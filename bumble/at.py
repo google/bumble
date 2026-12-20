@@ -20,14 +20,11 @@ class AtParsingError(core.InvalidPacketError):
     """Error raised when parsing AT commands fails."""
 
 
-def tokenize_parameters(buffer: bytes) -> list[bytes]:
-    """Split input parameters into tokens.
-    Removes space characters outside of double quote blocks:
-    T-rec-V-25 - 5.2.1 Command line general format: "Space characters (IA5 2/0)
-    are ignored [..], unless they are embedded in numeric or string constants"
-    Raises AtParsingError in case of invalid input string."""
+def _tokenize_parameters(buffer: bytes) -> list[tuple[bytes, bool]]:
+    """Split input parameters into (token, quoted) pairs, where quoted tells that
+    the token comes from a double quote block and so is never a separator."""
 
-    tokens: list[bytearray] = []
+    tokens: list[tuple[bytes, bool]] = []
     in_quotes = False
     token = bytearray()
     for b in buffer:
@@ -37,20 +34,20 @@ def tokenize_parameters(buffer: bytes) -> list[bytes]:
             token.extend(char)
             if char == b'"':
                 in_quotes = False
-                tokens.append(token[1:-1])
+                tokens.append((bytes(token[1:-1]), True))
                 token = bytearray()
         else:
             match char:
                 case b' ':
                     pass
                 case b',' | b')':
-                    tokens.append(token)
-                    tokens.append(char)
+                    tokens.append((bytes(token), False))
+                    tokens.append((bytes(char), False))
                     token = bytearray()
                 case b'(':
                     if len(token) > 0:
                         raise AtParsingError("open_paren following regular character")
-                    tokens.append(char)
+                    tokens.append((bytes(char), False))
                 case b'"':
                     if len(token) > 0:
                         raise AtParsingError("quote following regular character")
@@ -59,19 +56,32 @@ def tokenize_parameters(buffer: bytes) -> list[bytes]:
                 case _:
                     token.extend(char)
 
-    tokens.append(token)
-    return [bytes(token) for token in tokens if len(token) > 0]
+    tokens.append((bytes(token), False))
+    return [(token, quoted) for token, quoted in tokens if len(token) > 0]
+
+
+def tokenize_parameters(buffer: bytes) -> list[bytes]:
+    """Split input parameters into tokens.
+    Removes space characters outside of double quote blocks:
+    T-rec-V-25 - 5.2.1 Command line general format: "Space characters (IA5 2/0)
+    are ignored [..], unless they are embedded in numeric or string constants"
+    Raises AtParsingError in case of invalid input string."""
+
+    return [token for token, _ in _tokenize_parameters(buffer)]
 
 
 def parse_parameters(buffer: bytes) -> list[bytes | list]:
     """Parse the parameters using the comma and parenthesis separators.
     Raises AtParsingError in case of invalid input string."""
 
-    tokens = tokenize_parameters(buffer)
+    tokens = _tokenize_parameters(buffer)
     accumulator: list[list] = [[]]
     current: bytes | list = b''
 
-    for token in tokens:
+    for token, quoted in tokens:
+        if quoted:
+            current = token
+            continue
         match token:
             case b',':
                 accumulator[-1].append(current)
