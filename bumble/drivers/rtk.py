@@ -689,11 +689,11 @@ class Driver(common.Driver):
         # Download the payload, one fragment at a time.
         fragment_count = math.ceil(len(payload) / RTK_FRAGMENT_LENGTH)
         for fragment_index in range(fragment_count):
-            # NOTE: the Linux driver somehow adds 1 to the index after it wraps around.
-            # That's odd, but we"ll do the same here.
-            download_index = fragment_index & 0x7F
-            if download_index >= 0x80:
-                download_index += 1
+            # As in Linux btrtl.c, only the first fragment uses index 0.
+            # Subsequent fragments cycle through 1..127, leaving bit 7 for the end.
+            download_index = (
+                0 if fragment_index == 0 else (fragment_index - 1) % 0x7F + 1
+            )
             if fragment_index == fragment_count - 1:
                 download_index |= 0x80  # End marker.
             fragment_offset = fragment_index * RTK_FRAGMENT_LENGTH
