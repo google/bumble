@@ -14,7 +14,7 @@
 
 import asyncio
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal
 from unittest import mock
 
 import pytest
@@ -928,3 +928,144 @@ async def test_open_usb_transport_invalid_options(spec):
     ):
         await usb.open_usb_transport(spec)
     context.close.assert_called_once()
+
+
+def _make_bulk_in_transfer(payload: bytes) -> mock.Mock:
+    transfer = mock.Mock()
+    transfer.getUserData.return_value = hci.HCI_ACL_DATA_PACKET
+    transfer.getStatus.return_value = usb.usb1.TRANSFER_COMPLETED
+    transfer.getBuffer.return_value = payload
+    transfer.getActualLength.return_value = len(payload)
+    return transfer
+
+
+@pytest.mark.asyncio
+async def test_usb_packet_source_bulk_in_event_mode() -> None:
+    # Enable poll_sync deferral (Intel VID 0x8087) to verify bulk IN events are
+    # emitted immediately as HCI_EVENT_PACKET rather than deferred as ACL.
+    source = usb.UsbPacketSource(
+        mock.Mock(),
+        {'vendor_id': 0x8087, 'product_id': 0x0036},
+        None,
+        None,
+        None,
+        intr_interval=1.0,
+        poll_sync=True,
+    )
+    # 6-byte HCI_Command_Complete for HCI_Intel_Secure_Send (0xFC09); bytes 2-3
+    # (0x1f, 0x09) would be misread as a 2335-byte ACL length by AclPacketSplitter.
+    cmd_complete = bytes([0x0E, 0x04, 0x1F, 0x09, 0xFC, 0x00])
+
+    source.set_bulk_in_event_mode(True)
+    source.transfer_callback(_make_bulk_in_transfer(cmd_complete))
+    await asyncio.sleep(0.01)
+
+    assert source.queue.qsize() == 1
+    assert source.queue.get_nowait() == bytes([hci.HCI_EVENT_PACKET]) + cmd_complete
+    assert not source.acl_queue
+
+    # Restoring ACL mode frames normal ACL packets again.
+    source.set_bulk_in_event_mode(False)
+    source.intr_interval = 0.0
+    acl_payload = bytes([0x01, 0x00, 0x02, 0x00, 0xDE, 0xAD])
+    source.transfer_callback(_make_bulk_in_transfer(acl_payload))
+    await asyncio.sleep(0.01)
+
+    assert source.queue.qsize() == 1
+    assert source.queue.get_nowait() == bytes([hci.HCI_ACL_DATA_PACKET]) + acl_payload
+    await source.terminate()
+
+
+@pytest.mark.asyncio
+async def test_intel_load_firmware_toggles_bulk_in_event_mode(tmp_path) -> None:
+    from bumble import host as bumble_host  # pylint: disable=import-outside-toplevel
+    from bumble.drivers import intel  # pylint: disable=import-outside-toplevel
+
+    fw_file = tmp_path / 'ibt-0291-0291.sfi'
+    fw_file.write_bytes(bytes(964))
+
+    source = usb.UsbPacketSource(
+        mock.Mock(),
+        {'vendor_id': 0x8087, 'product_id': 0x0036},
+        None,
+        None,
+        None,
+        intr_interval=1.0,
+        poll_sync=True,
+    )
+    events: list[bool] = []
+    orig_set = source.set_bulk_in_event_mode
+
+    def _spy_set(enabled: bool) -> None:
+        events.append(enabled)
+        orig_set(enabled)
+
+    source.set_bulk_in_event_mode = _spy_set  # type: ignore[method-assign]
+
+    class _FakeSink:
+        def on_packet(self, packet: bytes) -> None:
+            opcode = int.from_bytes(packet[1:3], 'little')
+            if opcode == intel.HCI_INTEL_SECURE_SEND_COMMAND:
+                resp = bytes([0x0E, 0x04, 0x1F, 0x09, 0xFC, 0x00])
+                source.transfer_callback(_make_bulk_in_transfer(resp))
+            elif opcode == intel.HCI_INTEL_RESET_COMMAND:
+                # Boot complete vendor event (0x02).
+                boot_evt = bytes([0xFF, 0x01, 0x02])
+                source.queue_packet(hci.HCI_EVENT_PACKET, boot_evt)
+
+    sink = _FakeSink()
+    h = bumble_host.Host(controller_source=source, controller_sink=sink)
+    source.dequeue_task = asyncio.create_task(source.dequeue())
+    driver = intel.Driver(h)
+
+    device_info = {
+        intel.ValueType.CURRENT_MODE_OF_OPERATION: intel.ModeOfOperation.BOOTLOADER,
+        intel.ValueType.HARDWARE_INFO: intel.HardwareInfo(
+            intel.HardwarePlatform.INTEL_37, intel.HardwareVariant.GALE_PEAK
+        ),
+        intel.ValueType.CNVI: 0x0291,
+        intel.ValueType.CNVR: 0x0291,
+        intel.ValueType.SECURE_BOOT_ENGINE_TYPE: intel.SecureBootEngineType.ECDSA,
+    }
+
+    orig_wait = driver.firmware_load_complete.wait
+
+    async def _complete_wait() -> Literal[True]:
+        # Firmware download complete vendor event (0x06) on bulk IN.
+        dl_evt = bytes([0xFF, 0x01, 0x06])
+        source.transfer_callback(_make_bulk_in_transfer(dl_evt))
+        return await orig_wait()
+
+    driver.firmware_load_complete.wait = _complete_wait  # type: ignore[method-assign]
+
+    try:
+        with (
+            mock.patch.object(driver, 'read_device_info', return_value=device_info),
+            mock.patch.object(intel, '_find_binary_path', return_value=fw_file),
+            mock.patch.object(driver, 'load_ddc_if_any', new=mock.AsyncMock()),
+        ):
+            await asyncio.wait_for(driver.load_firmware(), timeout=2.0)
+
+        assert events == [True, False]
+        assert isinstance(
+            source.splitters[hci.HCI_ACL_DATA_PACKET], usb.AclPacketSplitter
+        )
+
+        # Also verify restoration when firmware loading fails mid-transfer.
+        events.clear()
+        with (
+            mock.patch.object(driver, 'read_device_info', return_value=device_info),
+            mock.patch.object(intel, '_find_binary_path', return_value=fw_file),
+            mock.patch.object(
+                driver, 'send_firmware_data', side_effect=RuntimeError('boom')
+            ),
+            pytest.raises(RuntimeError, match='boom'),
+        ):
+            await driver.load_firmware()
+
+        assert events == [True, False]
+        assert isinstance(
+            source.splitters[hci.HCI_ACL_DATA_PACKET], usb.AclPacketSplitter
+        )
+    finally:
+        await source.terminate()

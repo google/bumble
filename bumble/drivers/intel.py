@@ -527,67 +527,77 @@ class Driver(common.Driver):
 
         self.host.on("vendor_event", on_vendor_event)
 
-        # We need to temporarily intercept packets from the controller,
-        # because they are formatted as HCI event packets but are received
-        # on the ACL channel, so the host parser would get confused.
+        # We need to temporarily intercept packets from the controller and switch
+        # the USB bulk IN endpoint to HCI event framing, because responses to
+        # HCI_Intel_Secure_Send are formatted as HCI event packets but arrive on
+        # the ACL channel (bulk IN), where AclPacketSplitter would misread the
+        # event header bytes as an ACL length and stall.
         saved_on_packet = self.host.on_packet
+        set_bulk_in_event_mode = getattr(
+            self.host.hci_source, "set_bulk_in_event_mode", None
+        )
         self.host.on_packet = self.on_packet  # type: ignore
+        if set_bulk_in_event_mode is not None:
+            set_bulk_in_event_mode(True)
         self.firmware_load_complete.clear()
 
-        # Send the CSS header
-        data = firmware_image[
-            boot_params.css_header_offset : boot_params.css_header_offset
-            + boot_params.css_header_size
-        ]
-        await self.send_firmware_data(0x00, data)
-
-        # Send the PKI header
-        data = firmware_image[
-            boot_params.pki_offset : boot_params.pki_offset + boot_params.pki_size
-        ]
-        await self.send_firmware_data(0x03, data)
-
-        # Send the Signature header
-        data = firmware_image[
-            boot_params.sig_offset : boot_params.sig_offset + boot_params.sig_size
-        ]
-        await self.send_firmware_data(0x02, data)
-
-        # Send the rest of the image.
-        # The payload consists of command objects, which are sent when they add up
-        # to a multiple of 4 bytes.
         boot_address = 0
-        offset = boot_params.write_offset
-        fragment_size = 0
-        while offset + 3 < len(firmware_image):
-            (command_opcode,) = struct.unpack_from(
-                "<H", firmware_image, offset + fragment_size
-            )
-            command_size = firmware_image[offset + fragment_size + 2]
-            if command_opcode == HCI_INTEL_WRITE_BOOT_PARAMS_COMMAND:
-                (boot_address,) = struct.unpack_from(
-                    "<I", firmware_image, offset + fragment_size + 3
-                )
-                logger.debug(
-                    "found HCI_INTEL_WRITE_BOOT_PARAMS_COMMAND, "
-                    f"boot_address={boot_address}"
-                )
-            fragment_size += 3 + command_size
-            if fragment_size % 4 == 0:
-                await self.send_firmware_data(
-                    0x01, firmware_image[offset : offset + fragment_size]
-                )
-                logger.debug(f"sent {fragment_size} bytes")
-                offset += fragment_size
-                fragment_size = 0
+        try:
+            # Send the CSS header
+            data = firmware_image[
+                boot_params.css_header_offset : boot_params.css_header_offset
+                + boot_params.css_header_size
+            ]
+            await self.send_firmware_data(0x00, data)
 
-        # Wait for the firmware loading to be complete.
-        logger.debug("waiting for firmware to be loaded")
-        await self.firmware_load_complete.wait()
-        logger.debug("firmware loaded")
+            # Send the PKI header
+            data = firmware_image[
+                boot_params.pki_offset : boot_params.pki_offset + boot_params.pki_size
+            ]
+            await self.send_firmware_data(0x03, data)
 
-        # Restore the original packet handler.
-        self.host.on_packet = saved_on_packet  # type: ignore
+            # Send the Signature header
+            data = firmware_image[
+                boot_params.sig_offset : boot_params.sig_offset + boot_params.sig_size
+            ]
+            await self.send_firmware_data(0x02, data)
+
+            # Send the rest of the image.
+            # The payload consists of command objects, which are sent when they add up
+            # to a multiple of 4 bytes.
+            offset = boot_params.write_offset
+            fragment_size = 0
+            while offset + 3 < len(firmware_image):
+                (command_opcode,) = struct.unpack_from(
+                    "<H", firmware_image, offset + fragment_size
+                )
+                command_size = firmware_image[offset + fragment_size + 2]
+                if command_opcode == HCI_INTEL_WRITE_BOOT_PARAMS_COMMAND:
+                    (boot_address,) = struct.unpack_from(
+                        "<I", firmware_image, offset + fragment_size + 3
+                    )
+                    logger.debug(
+                        "found HCI_INTEL_WRITE_BOOT_PARAMS_COMMAND, "
+                        f"boot_address={boot_address}"
+                    )
+                fragment_size += 3 + command_size
+                if fragment_size % 4 == 0:
+                    await self.send_firmware_data(
+                        0x01, firmware_image[offset : offset + fragment_size]
+                    )
+                    logger.debug(f"sent {fragment_size} bytes")
+                    offset += fragment_size
+                    fragment_size = 0
+
+            # Wait for the firmware loading to be complete.
+            logger.debug("waiting for firmware to be loaded")
+            await self.firmware_load_complete.wait()
+            logger.debug("firmware loaded")
+        finally:
+            if set_bulk_in_event_mode is not None:
+                set_bulk_in_event_mode(False)
+            # Restore the original packet handler.
+            self.host.on_packet = saved_on_packet  # type: ignore
 
         # Reset
         self.reset_complete.clear()

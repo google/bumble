@@ -764,6 +764,23 @@ class UsbPacketSource(asyncio.Protocol, BaseSource):
         self.lock = threading.Lock()
         self.event_hook: Callable[[bytes], None] | None = None
 
+    def set_bulk_in_event_mode(self, enabled: bool) -> None:
+        """Switches the bulk IN (ACL) endpoint between ACL and HCI event framing.
+
+        Some controllers (such as Intel controllers in bootloader mode during
+        firmware download) return HCI event packets on the bulk IN endpoint
+        instead of the interrupt IN endpoint.
+        """
+        with self.lock:
+            if enabled:
+                self.splitters[hci.HCI_ACL_DATA_PACKET] = EventPacketSplitter(
+                    lambda packet: self.queue_packet(hci.HCI_EVENT_PACKET, packet)
+                )
+            else:
+                self.splitters[hci.HCI_ACL_DATA_PACKET] = AclPacketSplitter(
+                    lambda packet: self.queue_packet(hci.HCI_ACL_DATA_PACKET, packet)
+                )
+
     def start_sco(self, isochronous_in: usb1.USBEndpoint) -> None:
         '''Starts receiving SCO data from an isochronous endpoint.'''
         self.isochronous_in = isochronous_in
