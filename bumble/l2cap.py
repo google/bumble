@@ -2458,15 +2458,14 @@ class LeCreditBasedChannel(utils.EventEmitter):
                 self.drained.set()
                 return
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: SupportsBytes | bytes) -> None:
         if self.state != self.State.CONNECTED:
             logger.warning('not connected, dropping data')
             return
 
-        # Queue the data, copying buffers that are not bytes since they could
-        # change before they are sent
-        if not isinstance(data, bytes):
-            data = bytes(memoryview(data))
+        # Queue the data as bytes, so that a mutable buffer can be reused by the
+        # caller before it is sent
+        data = bytes(data)
         self.out_queue.append(data)
         self.drained.clear()
         logger.debug(
