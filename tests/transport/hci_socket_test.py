@@ -17,6 +17,7 @@
 # -----------------------------------------------------------------------------
 import asyncio
 import errno
+from collections.abc import Callable
 from unittest import mock
 
 import pytest
@@ -58,7 +59,7 @@ async def open_fake_transport(monkeypatch, error: OSError):
     monkeypatch.setattr(hci_socket.ctypes, 'CDLL', lambda *_args, **_kwargs: libc)
 
     loop = asyncio.get_running_loop()
-    readers = {}
+    readers: dict[int, Callable[[], None]] = {}
     monkeypatch.setattr(
         loop, 'add_reader', lambda fd, callback: readers.__setitem__(fd, callback)
     )
