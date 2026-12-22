@@ -251,6 +251,7 @@ class Host(utils.EventEmitter):
     acl_packet_queue: DataPacketQueue | None = None
     le_acl_packet_queue: DataPacketQueue | None = None
     iso_packet_queue: DataPacketQueue | None = None
+    hci_source: TransportSource | None = None
     hci_sink: TransportSink | None = None
     hci_metadata: dict[str, Any]
     long_term_key_provider: Callable[[int, bytes, int], Awaitable[bytes | None]] | None
@@ -656,6 +657,7 @@ class Host(utils.EventEmitter):
         self.hci_sink = sink
 
     def set_packet_source(self, source: TransportSource) -> None:
+        self.hci_source = source
         source.set_packet_sink(self)
         self.hci_metadata = getattr(source, 'metadata', self.hci_metadata)
 
