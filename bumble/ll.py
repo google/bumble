@@ -49,6 +49,7 @@ class ConnectInd(AdvertisingPdu):
 class AdvInd(AdvertisingPdu):
     advertiser_address: hci.Address
     data: bytes
+    scan_response_data: bytes = b''
 
 
 @dataclasses.dataclass
@@ -68,6 +69,7 @@ class AdvExtInd(AdvertisingPdu):
     advertiser_address: hci.Address
     data: bytes
 
+    scan_response_data: bytes = b''
     target_address: hci.Address | None = None
     adi: int | None = None
     sid: int = 0

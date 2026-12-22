@@ -330,3 +330,50 @@ async def test_send_acl_data_invalid_transport():
             transport=99,  # type: ignore[arg-type]
             data=b'',
         )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize('extended', (False, True))
+@pytest.mark.asyncio
+async def test_scan_response_report_carries_scan_response_data(extended: bool):
+    link = LocalLink()
+    c1, d1 = _make_device(
+        'scanner',
+        link,
+        hci.Address('00:11:22:33:66:01', hci.Address.PUBLIC_DEVICE_ADDRESS),
+        hci.Address('C0:11:22:33:66:01', hci.Address.RANDOM_DEVICE_ADDRESS),
+    )
+    c2, d2 = _make_device(
+        'advertiser',
+        link,
+        hci.Address('00:11:22:33:66:02', hci.Address.PUBLIC_DEVICE_ADDRESS),
+        hci.Address('C0:11:22:33:66:02', hci.Address.RANDOM_DEVICE_ADDRESS),
+    )
+    if not extended:
+        # Use the legacy advertising commands and legacy advertising reports.
+        for controller in (c1, c2):
+            controller.le_features &= ~hci.LeFeatureMask.LE_EXTENDED_ADVERTISING
+
+    await d1.power_on()
+    await d2.power_on()
+
+    advertising_data = bytes([2, 0x01, 0x06])
+    scan_response_data = bytes([9, 0x09]) + b'MyDevice'
+
+    scan_response = asyncio.get_running_loop().create_future()
+
+    def on_advertisement(advertisement: device.Advertisement) -> None:
+        if advertisement.is_scan_response and not scan_response.done():
+            scan_response.set_result(advertisement)
+
+    d1.on(d1.EVENT_ADVERTISEMENT, on_advertisement)
+    await d1.start_scanning(filter_duplicates=False)
+    await d2.start_advertising(
+        advertising_data=advertising_data,
+        scan_response_data=scan_response_data,
+        advertising_interval_min=20,
+        advertising_interval_max=20,
+    )
+
+    advertisement = await asyncio.wait_for(scan_response, 5)
+    assert advertisement.data_bytes == scan_response_data
