@@ -2458,7 +2458,7 @@ class LeCreditBasedChannel(utils.EventEmitter):
                 self.drained.set()
                 return
 
-    def write(self, data: SupportsBytes | bytes) -> None:
+    def write(self, data: SupportsBytes) -> None:
         if self.state != self.State.CONNECTED:
             logger.warning('not connected, dropping data')
             return
