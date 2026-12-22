@@ -65,6 +65,14 @@ RTK_EPATCH_SIGNATURE = b"Realtech"
 
 RTK_FRAGMENT_LENGTH = 252
 
+
+def rtk_firmware_download_index(fragment_index: int) -> int:
+    """Return the 7-bit download index for a firmware fragment."""
+    if fragment_index == 0:
+        return 0
+    return (fragment_index - 1) % 127 + 1
+
+
 RTK_FIRMWARE_DIR_ENV = "BUMBLE_RTK_FIRMWARE_DIR"
 RTK_LINUX_FIRMWARE_DIR = "/lib/firmware/rtl_bt"
 
@@ -689,11 +697,7 @@ class Driver(common.Driver):
         # Download the payload, one fragment at a time.
         fragment_count = math.ceil(len(payload) / RTK_FRAGMENT_LENGTH)
         for fragment_index in range(fragment_count):
-            # NOTE: the Linux driver somehow adds 1 to the index after it wraps around.
-            # That's odd, but we"ll do the same here.
-            download_index = fragment_index & 0x7F
-            if download_index >= 0x80:
-                download_index += 1
+            download_index = rtk_firmware_download_index(fragment_index)
             if fragment_index == fragment_count - 1:
                 download_index |= 0x80  # End marker.
             fragment_offset = fragment_index * RTK_FRAGMENT_LENGTH
