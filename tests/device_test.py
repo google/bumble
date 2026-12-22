@@ -24,7 +24,7 @@ from unittest import mock
 
 import pytest
 
-from bumble import gatt, hci, smp, utils
+from bumble import core, gatt, hci, smp, utils
 from bumble.core import (
     AdvertisingData,
     InvalidStateError,
@@ -989,6 +989,63 @@ async def test_remote_name_request():
     await devices[1].power_on()
     actual_name = await devices[0].request_remote_name(devices[1].public_address)
     assert actual_name == expected_name
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_classic_timeout_pages_again_after_page_timeout():
+    devices = TwoDevices()
+    devices[0].classic_enabled = True
+    await devices[0].power_on()
+    controller = devices.controllers[0]
+    absent_address = hci.Address('F0:F1:F2:F3:F4:F5', hci.Address.PUBLIC_DEVICE_ADDRESS)
+
+    # Keep the controller's page timeout short, so it ends several pages before
+    # the timeout does.
+    controller.classic_page_timeout = 16  # 10 ms
+    with mock.patch.object(
+        controller,
+        'on_hci_create_connection_command',
+        wraps=controller.on_hci_create_connection_command,
+    ) as create_connection:
+        with pytest.raises(core.TimeoutError):
+            await devices[0].connect_classic(absent_address, timeout=0.1)
+
+    assert create_connection.call_count > 1
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_classic_without_timeout_pages_until_answered():
+    devices = TwoDevices()
+    devices[0].classic_enabled = True
+    devices[1].classic_enabled = True
+    await devices[0].power_on()
+    await devices[1].power_on()
+    controller = devices.controllers[0]
+    controller.classic_page_timeout = 16  # 10 ms
+    peer_address = devices[1].public_address
+
+    # The peer isn't on the link at first, so the first pages time out.
+    devices.link.remove_controller(devices.controllers[1])
+
+    async def rejoin_later():
+        await asyncio.sleep(0.05)
+        devices.link.add_controller(devices.controllers[1])
+
+    rejoin = asyncio.create_task(rejoin_later())
+    with mock.patch.object(
+        controller,
+        'on_hci_create_connection_command',
+        wraps=controller.on_hci_create_connection_command,
+    ) as create_connection:
+        connection = await asyncio.wait_for(
+            devices[0].connect_classic(peer_address, timeout=None), 1.0
+        )
+    await rejoin
+
+    assert connection.peer_address == peer_address
+    assert create_connection.call_count > 1
 
 
 # -----------------------------------------------------------------------------

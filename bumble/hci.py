@@ -3633,6 +3633,7 @@ class HCI_Write_Connection_Accept_Timeout_Command(
 
 
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 @HCI_SyncCommand.sync_command(HCI_StatusReturnParameters)
 @dataclasses.dataclass
 class HCI_Write_Page_Timeout_Command(HCI_SyncCommand[HCI_StatusReturnParameters]):

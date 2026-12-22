@@ -4085,6 +4085,27 @@ class Device(utils.CompositeEventEmitter):
 
         assert isinstance(peer_address, hci.Address)
 
+        # Page until `timeout` runs out, or forever without one, starting a new page
+        # each time the controller's page timeout ends one without an answer. The
+        # controller's page timeout is left as it is: it is a controller-wide setting.
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            remaining = None
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise core.TimeoutError()
+            try:
+                return await self._connect_classic_once(peer_address, remaining)
+            except core.ConnectionError as error:
+                if error.error_code != hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR:
+                    raise
+                logger.debug(f'page timeout connecting to {peer_address}, retrying')
+
+    async def _connect_classic_once(
+        self, peer_address: hci.Address, timeout: float | None
+    ) -> Connection:
         def on_connection(connection):
             if (
                 # match BR/EDR connection event against peer address
@@ -4143,9 +4164,14 @@ class Device(utils.CompositeEventEmitter):
                     asyncio.shield(pending_connection), timeout
                 )
             except TimeoutError:
-                await self.send_sync_command(
-                    hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
-                )
+                try:
+                    await self.send_sync_command(
+                        hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
+                    )
+                except hci.HCI_Error as error:
+                    # The page ended on its own just before the cancel, so the
+                    # Connection Complete event is already on its way.
+                    logger.debug(f'connection cancel not needed: {error}')
 
                 try:
                     return await utils.cancel_on_event(
