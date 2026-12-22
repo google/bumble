@@ -945,9 +945,9 @@ class Controller:
             connection_handle=connection.handle,
             role=connection.role,
             peer_address=peer_address,
-            connection_interval=10,  # FIXME
-            peripheral_latency=0,  # FIXME
-            supervision_timeout=10,  # FIXME
+            connection_interval=packet.interval,
+            peripheral_latency=packet.latency,
+            supervision_timeout=packet.timeout,
             central_clock_accuracy=7,  # FIXME
         )
 

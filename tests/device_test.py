@@ -40,6 +40,7 @@ from bumble.device import (
     CigParameters,
     CisLink,
     Connection,
+    ConnectionParametersPreferences,
     Device,
     DeviceConfiguration,
     PeriodicAdvertisingParameters,
@@ -1347,6 +1348,31 @@ async def test_classic_ssp_no_input_no_output_keyboard_fallback():
     )
     assert link_key0 is not None
     assert link_key0 == link_key1
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_initial_le_connection_parameters():
+    devices = TwoDevices()
+    for device in devices:
+        await device.power_on()
+
+    peripheral_connection = asyncio.get_running_loop().create_future()
+    devices[1].once(devices[1].EVENT_CONNECTION, peripheral_connection.set_result)
+    await devices[1].start_advertising(advertising_interval_min=1.0)
+    preferences = ConnectionParametersPreferences(
+        connection_interval_min=30.0,
+        connection_interval_max=30.0,
+        max_latency=3,
+        supervision_timeout=2000,
+    )
+    central = await devices[0].connect(
+        devices[1].random_address,
+        connection_parameters_preferences={hci.HCI_LE_1M_PHY: preferences},
+    )
+    peripheral = await asyncio.wait_for(peripheral_connection, _TIMEOUT)
+
+    assert peripheral.parameters == central.parameters
 
 
 # -----------------------------------------------------------------------------
