@@ -3633,21 +3633,6 @@ class HCI_Write_Connection_Accept_Timeout_Command(
 
 
 # -----------------------------------------------------------------------------
-@dataclasses.dataclass
-class HCI_Read_Page_Timeout_ReturnParameters(HCI_StatusReturnParameters):
-    page_timeout: int = field(metadata=metadata(2))
-
-
-@HCI_SyncCommand.sync_command(HCI_Read_Page_Timeout_ReturnParameters)
-@dataclasses.dataclass
-class HCI_Read_Page_Timeout_Command(
-    HCI_SyncCommand[HCI_Read_Page_Timeout_ReturnParameters]
-):
-    '''
-    See Bluetooth spec @ 7.3.15 Read Page Timeout Command
-    '''
-
-
 # -----------------------------------------------------------------------------
 @HCI_SyncCommand.sync_command(HCI_StatusReturnParameters)
 @dataclasses.dataclass

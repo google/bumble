@@ -992,34 +992,6 @@ async def test_remote_name_request():
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_connect_classic_timeout_sets_page_timeout():
-    devices = TwoDevices()
-    devices[0].classic_enabled = True
-    await devices[0].power_on()
-    controller = devices.controllers[0]
-    controller.classic_page_timeout = 0x1234
-    absent_address = hci.Address('F0:F1:F2:F3:F4:F5', hci.Address.PUBLIC_DEVICE_ADDRESS)
-
-    written = []
-    on_write = controller.on_hci_write_page_timeout_command
-
-    def record_write(command):
-        written.append(command.page_timeout)
-        return on_write(command)
-
-    with mock.patch.object(
-        controller, 'on_hci_write_page_timeout_command', side_effect=record_write
-    ):
-        with pytest.raises(core.TimeoutError):
-            await devices[0].connect_classic(absent_address, timeout=0.05)
-
-    # 50 ms is 80 slots, plus 160 slots of margin, then the old value is restored.
-    assert written == [240, 0x1234]
-    assert controller.classic_page_timeout == 0x1234
-
-
-# -----------------------------------------------------------------------------
-@pytest.mark.asyncio
 async def test_connect_classic_timeout_pages_again_after_page_timeout():
     devices = TwoDevices()
     devices[0].classic_enabled = True
@@ -1027,21 +999,16 @@ async def test_connect_classic_timeout_pages_again_after_page_timeout():
     controller = devices.controllers[0]
     absent_address = hci.Address('F0:F1:F2:F3:F4:F5', hci.Address.PUBLIC_DEVICE_ADDRESS)
 
-    # Keep the page timeout short, so the controller ends several pages before
+    # Keep the controller's page timeout short, so it ends several pages before
     # the timeout does.
+    controller.classic_page_timeout = 16  # 10 ms
     with mock.patch.object(
         controller,
-        'on_hci_write_page_timeout_command',
-        return_value=hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS),
-    ):
-        controller.classic_page_timeout = 16  # 10 ms
-        with mock.patch.object(
-            controller,
-            'on_hci_create_connection_command',
-            wraps=controller.on_hci_create_connection_command,
-        ) as create_connection:
-            with pytest.raises(core.TimeoutError):
-                await devices[0].connect_classic(absent_address, timeout=0.1)
+        'on_hci_create_connection_command',
+        wraps=controller.on_hci_create_connection_command,
+    ) as create_connection:
+        with pytest.raises(core.TimeoutError):
+            await devices[0].connect_classic(absent_address, timeout=0.1)
 
     assert create_connection.call_count > 1
 

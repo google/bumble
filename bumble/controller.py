@@ -3486,16 +3486,6 @@ class Controller:
         '''
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
-    def on_hci_read_page_timeout_command(
-        self, _command: hci.HCI_Read_Page_Timeout_Command
-    ) -> hci.HCI_Read_Page_Timeout_ReturnParameters:
-        '''
-        See Bluetooth spec Vol 4, Part E - 7.3.15 Read Page Timeout Command
-        '''
-        return hci.HCI_Read_Page_Timeout_ReturnParameters(
-            status=hci.HCI_ErrorCode.SUCCESS, page_timeout=self.classic_page_timeout
-        )
-
     def on_hci_write_page_timeout_command(
         self, command: hci.HCI_Write_Page_Timeout_Command
     ) -> hci.HCI_StatusReturnParameters:
