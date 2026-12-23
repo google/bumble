@@ -182,6 +182,31 @@ async def test_default_namespace(temporary_file):
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
+async def test_default_namespace_save(temporary_file):
+    # With only one namespace in the file, the default namespace stands for that one.
+    # Saving must keep that namespace and the other keys in it.
+    def read_file():
+        return json.loads(pathlib.Path(temporary_file).read_text(encoding='utf-8'))
+
+    pathlib.Path(temporary_file).write_text(JSON1, encoding='utf-8')
+    original = read_file()
+    keystore = JsonKeyStore(None, temporary_file)
+
+    keys = PairingKeys(ltk=PairingKeys.Key(bytes(range(16))))
+    await keystore.update('foo', keys)
+    assert read_file() == {
+        'my_namespace': {**original['my_namespace'], 'foo': keys.to_dict()}
+    }
+
+    await keystore.delete('foo')
+    assert read_file() == original
+
+    await keystore.delete_all()
+    assert read_file() == {'my_namespace': {}}
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
 async def test_no_filename(tmp_path):
     import platformdirs
 
@@ -228,6 +253,7 @@ async def run_tests():
     await test_basic()
     await test_parsing()
     await test_default_namespace()
+    await test_default_namespace_save()
     await test_no_filename()
 
 
