@@ -48,6 +48,158 @@ async def test_safe_call_soon_schedules_callback_on_open_loop():
     assert args == ['scheduled']
 
 
+@pytest.mark.parametrize('padding_size', [1, 2, 8, 64])
+def test_event_packet_splitter_discards_zero_tail(padding_size):
+    packets = []
+    splitter = usb.EventPacketSplitter(packets.append)
+    # Read Local Extended Features responses captured at the USB boundary.
+    first = bytes.fromhex('0e0e0104100001020200000000000000')
+    second = bytes.fromhex('0e0e0104100002025807000000000000')
+
+    splitter.feed(first + bytes(padding_size))
+    assert packets == [first]
+    assert splitter.packet == b''
+
+    splitter.feed(second)
+    assert packets == [first, second]
+    assert splitter.packet == b''
+
+
+@pytest.mark.parametrize('padding_size', [0, 1, 8])
+def test_event_packet_splitter_preserves_multiple_events(padding_size):
+    packets = []
+    splitter = usb.EventPacketSplitter(packets.append)
+    first = b'\xff\x00'
+    second = b'\xff\x03\x00\x00\x00'
+
+    splitter.feed(first + second + bytes(padding_size))
+
+    assert packets == [first, second]
+    assert splitter.packet == b''
+
+
+@pytest.mark.parametrize('split_at', range(1, 16))
+def test_event_packet_splitter_preserves_fragmented_event(split_at):
+    packets = []
+    splitter = usb.EventPacketSplitter(packets.append)
+    event = bytes.fromhex('0e0e0104100001020200000000000000')
+
+    splitter.feed(event[:split_at])
+    assert packets == []
+    assert splitter.packet == event[:split_at]
+
+    splitter.feed(event[split_at:] + b'\x00')
+    assert packets == [event]
+    assert splitter.packet == b''
+
+
+@pytest.mark.parametrize('split_at', range(1, 16))
+def test_event_packet_splitter_preserves_next_event_fragment(split_at):
+    packets = []
+    splitter = usb.EventPacketSplitter(packets.append)
+    first = b'\xff\x03\x00\x00\x00'
+    second = bytes.fromhex('0e0e0104100002025807000000000000')
+
+    splitter.feed(first + second[:split_at])
+    assert packets == [first]
+    assert splitter.packet == second[:split_at]
+
+    splitter.feed(second[split_at:])
+    assert packets == [first, second]
+    assert splitter.packet == b''
+
+
+def test_event_packet_splitter_preserves_zero_only_callback():
+    packets = []
+    splitter = usb.EventPacketSplitter(packets.append)
+    event = b'\xff\x03\x00\x00\x00'
+
+    splitter.feed(event[:2])
+    splitter.feed(b'\x00\x00')
+    assert packets == []
+    assert splitter.packet == event[:4]
+
+    splitter.feed(b'\x00')
+    assert packets == [event]
+    assert splitter.packet == b''
+
+    # Completion in a previous callback must not discard a new fragment.
+    splitter.feed(b'\x00')
+    splitter.feed(b'')
+    assert packets == [event]
+    assert splitter.packet == b'\x00'
+
+
+def test_event_packet_splitter_recovers_after_emit_error():
+    packets = []
+    fail_once = True
+
+    def emit(packet):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise ValueError('emit failed')
+        packets.append(packet)
+
+    splitter = usb.EventPacketSplitter(emit)
+    first = b'\xff\x03\x00\x00\x00'
+    second = bytes.fromhex('0e0e0104100002025807000000000000')
+
+    with pytest.raises(ValueError, match='emit failed'):
+        splitter.feed(first)
+    assert splitter.packet == first
+
+    splitter.feed(second)
+    assert packets == [first, second]
+    assert splitter.packet == b''
+
+
+@pytest.mark.parametrize(
+    ('splitter_type', 'packet'),
+    [
+        (usb.AclPacketSplitter, b'\x00\x00\x02\x00\x00\x00'),
+        (usb.ScoPacketSplitter, b'\x00\x00\x02\x00\x00'),
+    ],
+)
+def test_non_event_packet_splitter_preserves_zero_data(splitter_type, packet):
+    packets = []
+    splitter = splitter_type(packets.append)
+
+    splitter.feed(packet + b'\x00')
+
+    assert packets == [packet]
+    assert splitter.packet == b'\x00'
+
+
+@pytest.mark.asyncio
+async def test_usb_packet_source_event_padding():
+    source = usb.UsbPacketSource(
+        mock.Mock(), {}, mock.Mock(), mock.Mock(), None, intr_interval=0
+    )
+    packets = [
+        bytes.fromhex('0e0e0104100001020200000000000000'),
+        bytes.fromhex('0e0e0104100002025807000000000000'),
+    ]
+    try:
+        for packet in packets:
+            transfer = mock.Mock()
+            transfer.getUserData.return_value = hci.HCI_EVENT_PACKET
+            transfer.getStatus.return_value = usb.usb1.TRANSFER_COMPLETED
+            transfer.getActualLength.return_value = len(packet) + 1
+            # Nonzero bytes beyond actual length must never enter the splitter.
+            transfer.getBuffer.return_value = packet + b'\x00\xff\xff'
+
+            source.transfer_callback(transfer)
+            await asyncio.sleep(0)
+
+            assert source.queue.get_nowait() == bytes([hci.HCI_EVENT_PACKET]) + packet
+            assert source.splitters[hci.HCI_EVENT_PACKET].packet == b''
+            transfer.submit.assert_called_once()
+        assert source.queue.empty()
+    finally:
+        await source.terminate()
+
+
 @pytest.mark.asyncio
 async def test_usb_packet_sink_iso_routing():
     # Mock usb1 device and endpoints
