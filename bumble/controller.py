@@ -3111,7 +3111,7 @@ class Controller:
         '''
 
         if (
-            command.subrate_max * (command.max_latency) > 500
+            command.subrate_max * (command.max_latency + 1) > 500
             or command.subrate_max < command.subrate_min
             or command.continuation_number >= command.subrate_max
         ):
@@ -3127,9 +3127,15 @@ class Controller:
         '''
         See Bluetooth spec Vol 6, Part E - 7.8.124 LE Subrate Request command
         '''
+        if not (
+            connection := self.find_le_connection_by_handle(command.connection_handle)
+        ):
+            return self._send_hci_command_status(
+                hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR, command.op_code
+            )
+
         if (
-            command.subrate_max * (command.max_latency) > 500
-            or command.continuation_number < command.continuation_number
+            command.subrate_max * (command.max_latency + 1) > 500
             or command.subrate_max < command.subrate_min
             or command.continuation_number >= command.subrate_max
         ):
@@ -3149,15 +3155,14 @@ class Controller:
                 supervision_timeout=command.supervision_timeout,
             )
         )
-        if connection := self.find_le_connection_by_handle(command.connection_handle):
-            connection.send_ll_control_pdu(
-                ll.SubrateInd(
-                    subrate_factor=2,
-                    peripheral_latency=2,
-                    continuation_number=command.continuation_number,
-                    timeout=command.supervision_timeout,
-                )
+        connection.send_ll_control_pdu(
+            ll.SubrateInd(
+                subrate_factor=2,
+                peripheral_latency=2,
+                continuation_number=command.continuation_number,
+                timeout=command.supervision_timeout,
             )
+        )
         return None
 
     def on_hci_le_set_event_mask_command(
