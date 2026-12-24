@@ -23,7 +23,13 @@ import re
 import pytest
 
 from bumble import sdp
-from bumble.core import BT_L2CAP_PROTOCOL_ID, UUID
+from bumble.core import (
+    BT_AUDIO_SINK_SERVICE,
+    BT_HANDSFREE_SERVICE,
+    BT_L2CAP_PROTOCOL_ID,
+    BT_RFCOMM_PROTOCOL_ID,
+    UUID,
+)
 from bumble.sdp import (
     SDP_BROWSE_GROUP_LIST_ATTRIBUTE_ID,
     SDP_PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE_ID,
@@ -253,6 +259,58 @@ async def test_service_search():
         )
         assert len(services) == 1
         assert services[0] == 0x00010001
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "pattern, expected",
+    [
+        ([BT_L2CAP_PROTOCOL_ID], [1, 2]),
+        ([BT_L2CAP_PROTOCOL_ID, BT_AUDIO_SINK_SERVICE], [1]),
+        ([BT_HANDSFREE_SERVICE, BT_L2CAP_PROTOCOL_ID], [2]),
+        ([BT_AUDIO_SINK_SERVICE, BT_HANDSFREE_SERVICE], []),
+        ([BT_L2CAP_PROTOCOL_ID, BT_RFCOMM_PROTOCOL_ID], []),
+        ([], []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_service_search_matches_all_uuids(pattern, expected):
+    # A service matches only if it contains every UUID of the search pattern
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    devices.devices[0].sdp_server.service_records.update(
+        {
+            handle: [
+                ServiceAttribute(
+                    SDP_SERVICE_RECORD_HANDLE_ATTRIBUTE_ID,
+                    DataElement.unsigned_integer_32(handle),
+                ),
+                ServiceAttribute(
+                    SDP_SERVICE_CLASS_ID_LIST_ATTRIBUTE_ID,
+                    DataElement.sequence([DataElement.uuid(service_class)]),
+                ),
+                ServiceAttribute(
+                    SDP_PROTOCOL_DESCRIPTOR_LIST_ATTRIBUTE_ID,
+                    DataElement.sequence(
+                        [DataElement.sequence([DataElement.uuid(BT_L2CAP_PROTOCOL_ID)])]
+                    ),
+                ),
+            ]
+            for handle, service_class in (
+                (1, BT_AUDIO_SINK_SERVICE),
+                (2, BT_HANDSFREE_SERVICE),
+            )
+        }
+    )
+
+    async with Client(devices.connections[1]) as client:
+        assert await client.search_services(pattern) == expected
+
+        attribute_lists = await client.search_attributes(
+            pattern, [SDP_SERVICE_RECORD_HANDLE_ATTRIBUTE_ID]
+        )
+        assert [attributes[0].value.value for attributes in attribute_lists] == expected
 
 
 # -----------------------------------------------------------------------------

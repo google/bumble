@@ -1106,21 +1106,23 @@ class Server:
         self.channel.write(response)
 
     def match_services(self, search_pattern: DataElement) -> dict[int, Service]:
-        # Find the services for which the attributes in the pattern is a subset of the
-        # service's attribute values (NOTE: the value search recurses into sequences)
-        matching_services = {}
-        for handle, service in self.service_records.items():
-            for uuid in search_pattern.value:
-                found = False
-                for attribute in service:
-                    if ServiceAttribute.is_uuid_in_value(uuid.value, attribute.value):
-                        found = True
-                        break
-                if found:
-                    matching_services[handle] = service
-                    break
+        # A service matches if each and every UUID in the pattern is contained within
+        # its attribute values (NOTE: the value search recurses into sequences)
+        uuids = [element.value for element in search_pattern.value]
+        if not uuids:
+            return {}
 
-        return matching_services
+        return {
+            handle: service
+            for handle, service in self.service_records.items()
+            if all(
+                any(
+                    ServiceAttribute.is_uuid_in_value(uuid, attribute.value)
+                    for attribute in service
+                )
+                for uuid in uuids
+            )
+        }
 
     def on_connection(self, channel):
         self.channel = channel
