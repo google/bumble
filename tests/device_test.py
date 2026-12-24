@@ -798,6 +798,59 @@ async def test_le_request_subrate():
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subrate_max, max_latency, accepted",
+    [(250, 1, True), (167, 2, False), (500, 1, False)],
+)
+async def test_le_subrate_max_latency_limit(subrate_max, max_latency, accepted):
+    # subrate_max * (max_latency + 1) must not exceed 500.
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    for update_subrate in (
+        devices[0].set_default_connection_subrate,
+        devices.connections[0].update_subrate,
+    ):
+        request = update_subrate(
+            subrate_min=1,
+            subrate_max=subrate_max,
+            max_latency=max_latency,
+            continuation_number=0,
+            supervision_timeout=32000,
+        )
+        if accepted:
+            await asyncio.wait_for(request, _TIMEOUT)
+            continue
+
+        with pytest.raises(HCI_Error) as error:
+            await asyncio.wait_for(request, _TIMEOUT)
+        assert (
+            error.value.error_code == hci.HCI_ErrorCode.INVALID_COMMAND_PARAMETERS_ERROR
+        )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_subrate_request_unknown_connection():
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    response = await devices[0].send_command(
+        hci.HCI_LE_Subrate_Request_Command(
+            connection_handle=devices.connections[0].handle + 1,
+            subrate_min=2,
+            subrate_max=2,
+            max_latency=2,
+            continuation_number=1,
+            supervision_timeout=2,
+        )
+    )
+
+    assert response.status == hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
 async def test_power_on_default_static_address_should_not_be_any():
     devices = TwoDevices()
     devices[0].static_address = devices[0].random_address = Address.ANY_RANDOM
