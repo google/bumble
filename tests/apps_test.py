@@ -43,6 +43,8 @@ from apps import (
 )
 from apps.player import player
 from apps.speaker import speaker
+from bumble import rfcomm
+from bumble.testing import test_utils
 from tools import (
     intel_fw_download,
     intel_util,
@@ -299,3 +301,43 @@ async def test_lea_unicast_ui_server() -> None:
             assert audio_bytes == b"audio-payload-lea"
     finally:
         await ui_server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed_first", (False, True))
+async def test_rfcomm_server_bridge_closed_by_peer(closed_first: bool) -> None:
+    """The TCP connection ends when the peer closes the RFCOMM channel, even if that
+    happens before the bridge is connected to the TCP server."""
+    received: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+
+    async def on_tcp_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        received.set_result(await reader.read())
+        writer.close()
+
+    devices = await test_utils.TwoDevices.create_with_connection()
+    accepted: asyncio.Future[rfcomm.DLC] = asyncio.get_running_loop().create_future()
+    channel = rfcomm.Server(devices[0]).listen(acceptor=accepted.set_result)
+    assert devices.connections[1]
+    multiplexer = await rfcomm.Client(devices.connections[1]).start()
+    peer_dlc = await multiplexer.open_dlc(channel)
+    dlc = await accepted
+
+    server = await asyncio.start_server(on_tcp_client, "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        bridge = rfcomm_bridge.ServerBridge(channel, "", False, "127.0.0.1", port)
+        peer_dlc.write(b"hello")
+        if closed_first:
+            await peer_dlc.disconnect()
+        bridge.on_rfcomm_channel(dlc)  # Runs in a task
+        if not closed_first:
+            async with asyncio.timeout(5):
+                while not dlc.listeners(dlc.EVENT_CLOSE):
+                    await asyncio.sleep(0.01)
+            await peer_dlc.disconnect()
+
+        assert await asyncio.wait_for(received, timeout=5) == b"hello"
+    finally:
+        server.close()

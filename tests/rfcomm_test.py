@@ -213,6 +213,35 @@ async def test_connection_and_disconnection() -> None:
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
+@pytest.mark.parametrize('closers', ((0,), (1,), (0, 1)))
+async def test_disconnection_closes_both_sides(closers: tuple[int, ...]) -> None:
+    devices = await test_utils.TwoDevices.create_with_connection()
+
+    accept_future: asyncio.Future[DLC] = asyncio.get_running_loop().create_future()
+    channel = Server(devices[0]).listen(acceptor=accept_future.set_result)
+
+    assert devices.connections[1]
+    multiplexer = await Client(devices.connections[1]).start()
+    initiator = await multiplexer.open_dlc(channel)
+    dlcs = (await accept_future, initiator)
+
+    # Both sides should be closed once, no matter which one disconnects
+    close_events: list[int] = []
+    for i, dlc in enumerate(dlcs):
+        dlc.on(dlc.EVENT_CLOSE, lambda i=i: close_events.append(i))
+    await asyncio.wait_for(
+        asyncio.gather(*(dlcs[closer].disconnect() for closer in closers)),
+        timeout=_TIMEOUT,
+    )
+
+    assert sorted(close_events) == [0, 1]
+    for dlc in dlcs:
+        assert dlc.state == DLC.State.DISCONNECTED
+        assert not dlc.multiplexer.dlcs
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
 async def test_receive_pdu_before_open_dlc_returns() -> None:
     devices = await test_utils.TwoDevices.create_with_connection()
     DATA = b'123'
