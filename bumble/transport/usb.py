@@ -684,6 +684,10 @@ DEFAULT_INTR_INTERVAL = 0.004
 USB_VENDOR_ID_INTEL = 0x8087
 POLL_SYNC_VENDOR_IDS = {USB_VENDOR_ID_INTEL}
 
+# Intel vendor HCI opcodes used to track bootloader firmware download framing.
+HCI_INTEL_RESET_COMMAND = hci.hci_vendor_command_op_code(0x0001)
+HCI_INTEL_SECURE_SEND_COMMAND = hci.hci_vendor_command_op_code(0x0009)
+
 
 def _get_intr_interval(
     device: usb1.USBDeviceHandle, interrupt_in: usb1.USBEndpoint
@@ -763,6 +767,7 @@ class UsbPacketSource(asyncio.Protocol, BaseSource):
         self.closed = False
         self.lock = threading.Lock()
         self.event_hook: Callable[[bytes], None] | None = None
+        self.bulk_in_event_mode = False
 
     def set_bulk_in_event_mode(self, enabled: bool) -> None:
         """Switches the bulk IN (ACL) endpoint between ACL and HCI event framing.
@@ -772,6 +777,9 @@ class UsbPacketSource(asyncio.Protocol, BaseSource):
         instead of the interrupt IN endpoint.
         """
         with self.lock:
+            if enabled == self.bulk_in_event_mode:
+                return
+            self.bulk_in_event_mode = enabled
             if enabled:
                 self.splitters[hci.HCI_ACL_DATA_PACKET] = EventPacketSplitter(
                     lambda packet: self.queue_packet(hci.HCI_EVENT_PACKET, packet)
@@ -1037,6 +1045,8 @@ class UsbPacketSource(asyncio.Protocol, BaseSource):
 
 
 class UsbTransport(Transport):
+    intel_bulk_in_events: bool = False
+
     def __init__(
         self,
         context: usb1.USBContext,
@@ -1061,6 +1071,12 @@ class UsbTransport(Transport):
         self.event_loop_should_exit = False
         self.lock = threading.Lock()
         self.closed = False
+        self.intel_bulk_in_events = (
+            isinstance(source.metadata, dict)
+            and source.metadata.get('vendor_id') == USB_VENDOR_ID_INTEL
+        )
+        if self.intel_bulk_in_events:
+            self.usb_sink.command_hook = self._on_command
 
         # Get exclusive access
         device.claimInterface(acl_interface.getNumber())
@@ -1111,7 +1127,7 @@ class UsbTransport(Transport):
         self.sco_alternate_setting = -1
         self.set_sco_alternate_setting(0)
         self.usb_source.event_hook = self.on_event_for_sco
-        self.usb_sink.command_hook = self.on_command_for_sco
+        self.usb_sink.command_hook = self._on_command
 
     def select_sco_alternate_setting(self) -> int:
         '''Returns the alternate setting for the current SCO links.
@@ -1152,6 +1168,28 @@ class UsbTransport(Transport):
             endpoints = self.sco_settings[alternate_setting]
             self.usb_source.start_sco(endpoints.isochronous_in)
             self.usb_sink.configure_sco(endpoints.isochronous_out, alternate_setting)
+
+    def _on_command(self, packet: bytes) -> None:
+        if self.intel_bulk_in_events:
+            self.on_command_for_intel(packet)
+        if self.sco_settings:
+            self.on_command_for_sco(packet)
+
+    def on_command_for_intel(self, packet: bytes) -> None:
+        """Tracks Intel bootloader firmware download on the bulk IN endpoint.
+
+        Intel controllers in bootloader mode return HCI event packets for
+        HCI_Intel_Secure_Send on the USB bulk IN (ACL) endpoint instead of the
+        interrupt IN endpoint. Switch bulk IN framing to HCI events while a
+        firmware download is active, and restore ACL framing on reset.
+        """
+        if len(packet) < 3:
+            return
+        opcode = int.from_bytes(packet[1:3], 'little')
+        if opcode == HCI_INTEL_SECURE_SEND_COMMAND:
+            self.usb_source.set_bulk_in_event_mode(True)
+        elif opcode in (HCI_INTEL_RESET_COMMAND, hci.HCI_RESET_COMMAND):
+            self.usb_source.set_bulk_in_event_mode(False)
 
     def on_command_for_sco(self, packet: bytes) -> None:
         '''Tracks the sample size of SCO data on HCI from the host commands.'''

@@ -957,6 +957,10 @@ async def test_usb_packet_source_bulk_in_event_mode() -> None:
     cmd_complete = bytes([0x0E, 0x04, 0x1F, 0x09, 0xFC, 0x00])
 
     source.set_bulk_in_event_mode(True)
+    event_splitter = source.splitters[hci.HCI_ACL_DATA_PACKET]
+    # Repeated calls with the same mode must be a no-op to preserve buffered bytes.
+    source.set_bulk_in_event_mode(True)
+    assert source.splitters[hci.HCI_ACL_DATA_PACKET] is event_splitter
     source.transfer_callback(_make_bulk_in_transfer(cmd_complete))
     await asyncio.sleep(0.01)
 
@@ -977,9 +981,13 @@ async def test_usb_packet_source_bulk_in_event_mode() -> None:
 
 
 @pytest.mark.asyncio
-async def test_intel_load_firmware_toggles_bulk_in_event_mode(tmp_path) -> None:
+@pytest.mark.parametrize('with_snooper', [False, True])
+async def test_intel_load_firmware_toggles_bulk_in_event_mode(
+    tmp_path, with_snooper: bool
+) -> None:
     from bumble import host as bumble_host  # pylint: disable=import-outside-toplevel
     from bumble.drivers import intel  # pylint: disable=import-outside-toplevel
+    from bumble.transport import common  # pylint: disable=import-outside-toplevel
 
     fw_file = tmp_path / 'ibt-0291-0291.sfi'
     fw_file.write_bytes(bytes(964))
@@ -997,24 +1005,48 @@ async def test_intel_load_firmware_toggles_bulk_in_event_mode(tmp_path) -> None:
     orig_set = source.set_bulk_in_event_mode
 
     def _spy_set(enabled: bool) -> None:
-        events.append(enabled)
+        if enabled != source.bulk_in_event_mode:
+            events.append(enabled)
         orig_set(enabled)
 
     source.set_bulk_in_event_mode = _spy_set  # type: ignore[method-assign]
 
-    class _FakeSink:
-        def on_packet(self, packet: bytes) -> None:
-            opcode = int.from_bytes(packet[1:3], 'little')
-            if opcode == intel.HCI_INTEL_SECURE_SEND_COMMAND:
-                resp = bytes([0x0E, 0x04, 0x1F, 0x09, 0xFC, 0x00])
-                source.transfer_callback(_make_bulk_in_transfer(resp))
-            elif opcode == intel.HCI_INTEL_RESET_COMMAND:
-                # Boot complete vendor event (0x02).
-                boot_evt = bytes([0xFF, 0x01, 0x02])
-                source.queue_packet(hci.HCI_EVENT_PACKET, boot_evt)
+    mock_bulk_out = mock.Mock()
+    mock_bulk_out.getAddress.return_value = 0x02
+    sink = usb.UsbPacketSink(mock.Mock(), mock_bulk_out, isochronous_out=None)
 
-    sink = _FakeSink()
-    h = bumble_host.Host(controller_source=source, controller_sink=sink)
+    def _fake_put_nowait(item: bytes) -> None:
+        opcode = int.from_bytes(item[1:3], 'little')
+        if opcode == intel.HCI_INTEL_SECURE_SEND_COMMAND:
+            resp = bytes([0x0E, 0x04, 0x1F, 0x09, 0xFC, 0x00])
+            source.transfer_callback(_make_bulk_in_transfer(resp))
+        elif opcode == intel.HCI_INTEL_RESET_COMMAND:
+            # Boot complete vendor event (0x02).
+            boot_evt = bytes([0xFF, 0x01, 0x02])
+            source.queue_packet(hci.HCI_EVENT_PACKET, boot_evt)
+
+    sink.packets.put_nowait = _fake_put_nowait  # type: ignore[method-assign]
+
+    acl_interface = mock.Mock()
+    acl_interface.getNumber.return_value = 0
+    acl_interface.getAlternateSetting.return_value = 0
+    with (
+        mock.patch.object(source, 'start'),
+        mock.patch.object(sink, 'start'),
+        mock.patch.object(usb.threading, 'Thread'),
+    ):
+        usb_transport = usb.UsbTransport(
+            mock.Mock(), mock.Mock(), acl_interface, None, source, sink
+        )
+
+    transport: common.Transport = usb_transport
+    if with_snooper:
+        transport = common.SnoopingTransport(usb_transport, mock.Mock())
+
+    h = bumble_host.Host(
+        controller_source=transport.source, controller_sink=transport.sink
+    )
+    assert not hasattr(h, 'hci_source')
     source.dequeue_task = asyncio.create_task(source.dequeue())
     driver = intel.Driver(h)
 
@@ -1051,21 +1083,65 @@ async def test_intel_load_firmware_toggles_bulk_in_event_mode(tmp_path) -> None:
             source.splitters[hci.HCI_ACL_DATA_PACKET], usb.AclPacketSplitter
         )
 
-        # Also verify restoration when firmware loading fails mid-transfer.
+        # Also verify HCI_Reset restores ACL framing after a Secure_Send.
         events.clear()
-        with (
-            mock.patch.object(driver, 'read_device_info', return_value=device_info),
-            mock.patch.object(intel, '_find_binary_path', return_value=fw_file),
-            mock.patch.object(
-                driver, 'send_firmware_data', side_effect=RuntimeError('boom')
-            ),
-            pytest.raises(RuntimeError, match='boom'),
-        ):
-            await driver.load_firmware()
-
+        secure_send = bytes([hci.HCI_COMMAND_PACKET, 0x09, 0xFC, 0x00])
+        hci_reset = bytes([hci.HCI_COMMAND_PACKET, 0x03, 0x0C, 0x00])
+        transport.sink.on_packet(secure_send)
+        assert source.bulk_in_event_mode is True
+        transport.sink.on_packet(hci_reset)
+        assert source.bulk_in_event_mode is False
         assert events == [True, False]
         assert isinstance(
             source.splitters[hci.HCI_ACL_DATA_PACKET], usb.AclPacketSplitter
         )
     finally:
         await source.terminate()
+
+
+def test_usb_transport_intel_command_hook_scoping() -> None:
+    acl_interface = mock.Mock()
+    acl_interface.getNumber.return_value = 0
+    acl_interface.getAlternateSetting.return_value = 0
+
+    # Non-Intel controller should not install the Intel command hook.
+    non_intel_source = mock.Mock()
+    non_intel_source.metadata = {'vendor_id': 0x0A12, 'product_id': 0x0001}
+    non_intel_sink = mock.Mock()
+    non_intel_sink.command_hook = None
+    with mock.patch.object(usb.threading, 'Thread'):
+        usb.UsbTransport(
+            mock.Mock(),
+            mock.Mock(),
+            acl_interface,
+            None,
+            non_intel_source,
+            non_intel_sink,
+        )
+    assert non_intel_sink.command_hook is None
+
+    # Intel controller with dynamic SCO keeps both hooks dispatched.
+    intel_source = mock.Mock()
+    intel_source.metadata = {'vendor_id': 0x8087, 'product_id': 0x0036}
+    intel_sink = mock.Mock()
+    sco_interface = mock.Mock()
+    sco_interface.getNumber.return_value = 1
+    sco_interface.getAlternateSetting.return_value = 0
+    with mock.patch.object(usb.threading, 'Thread'):
+        transport = usb.UsbTransport(
+            mock.Mock(),
+            mock.Mock(),
+            acl_interface,
+            sco_interface,
+            intel_source,
+            intel_sink,
+        )
+    transport.enable_dynamic_sco_alternate_setting(
+        {0: usb.ScoEndpoints(None, None), 1: usb.ScoEndpoints(mock.Mock(), mock.Mock())}
+    )
+    hook = intel_sink.command_hook
+    assert hook is not None
+    hook(bytes([hci.HCI_COMMAND_PACKET, 0x09, 0xFC, 0x00]))
+    intel_source.set_bulk_in_event_mode.assert_called_once_with(True)
+    hook(bytes(hci.HCI_Write_Voice_Setting_Command(voice_setting=0x0040)))
+    assert transport.sco_16_bit_samples is False
