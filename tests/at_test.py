@@ -29,7 +29,14 @@ def test_parse_parameters():
     assert at.parse_parameters(b'1, (2, "3, 4"), 5') == [b'1', [b'2', b'3, 4'], b'5']
 
 
+def test_parse_parameters_quoted_separators():
+    assert at.parse_parameters(b'",", 1') == [b',', b'1']
+    assert at.parse_parameters(b'"(", 1') == [b'(', b'1']
+    assert at.parse_parameters(b'1, (2, ")")') == [b'1', [b'2', b')']]
+
+
 # -----------------------------------------------------------------------------
 if __name__ == '__main__':
     test_tokenize_parameters()
     test_parse_parameters()
+    test_parse_parameters_quoted_separators()

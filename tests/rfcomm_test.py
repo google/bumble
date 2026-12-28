@@ -118,6 +118,71 @@ def test_empty_write_preserves_pending_drain() -> None:
 
 
 # -----------------------------------------------------------------------------
+def _make_send_recording_dlc(
+    mtu: int, tx_initial_credits: int
+) -> tuple[DLC, list[tuple[bytes, int]]]:
+    multiplexer = cast(
+        Multiplexer,
+        SimpleNamespace(
+            role=Multiplexer.Role.INITIATOR,
+            l2cap_channel=SimpleNamespace(peer_mtu=mtu + 5),
+        ),
+    )
+    dlc = DLC(
+        multiplexer,
+        dlci=2,
+        tx_max_frame_size=mtu,
+        tx_initial_credits=tx_initial_credits,
+        rx_max_frame_size=mtu,
+        rx_initial_credits=7,
+    )
+    assert dlc.mtu == mtu
+    frames: list[tuple[bytes, int]] = []
+    dlc.send_frame = lambda frame: frames.append(  # type: ignore[method-assign]
+        (bytes(frame.information), frame.p_f)
+    )
+    return dlc, frames
+
+
+# -----------------------------------------------------------------------------
+def test_writes_are_sent_in_order_across_credit_grants() -> None:
+    dlc, frames = _make_send_recording_dlc(mtu=100, tx_initial_credits=0)
+    dlc.rx_credits = dlc.rx_max_credits
+    data = bytes(range(256)) * 20
+
+    # Several writes queue up while there are no credits, then credits trickle in.
+    for start in range(0, len(data), 700):
+        dlc.write(data[start : start + 700])
+    assert not frames
+    for _ in range(len(data)):
+        if dlc.drained.is_set():
+            break
+        dlc.tx_credits += 3
+        dlc.process_tx()
+
+    assert b''.join(information for information, _ in frames) == data
+    assert [len(information) for information, _ in frames] == [100] * 51 + [20]
+    assert all(p_f == 0 for _, p_f in frames)
+    assert dlc.tx_buffer == b''
+
+
+# -----------------------------------------------------------------------------
+def test_rx_credits_are_sent_with_the_next_data_frame() -> None:
+    dlc, frames = _make_send_recording_dlc(mtu=10, tx_initial_credits=2)
+    dlc.rx_credits = 0
+    rx_credits_needed = dlc.rx_max_credits
+
+    dlc.write(b'0123456789abcdefghijklmnopq')
+
+    assert frames == [
+        (bytes([rx_credits_needed]) + b'012345678', 1),
+        (b'9abcdefghi', 0),
+    ]
+    assert dlc.tx_buffer == b'jklmnopq'
+    assert not dlc.drained.is_set()
+
+
+# -----------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_connection_and_disconnection() -> None:
     devices = test_utils.TwoDevices()

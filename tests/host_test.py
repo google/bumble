@@ -261,6 +261,40 @@ async def test_send_sync_command_timeout() -> None:
 
 
 @pytest.mark.asyncio
+async def test_response_to_other_command_is_ignored() -> None:
+    source = Source()
+    host = Host(source, Sink(source, None))
+    host.ready = True
+
+    command = asyncio.create_task(host.send_sync_command(HCI_Reset_Command()))
+    await asyncio.sleep(0)
+
+    # Late response to an earlier command
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                1,
+                hci.HCI_SET_EVENT_MASK_COMMAND,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    await asyncio.wait([command], timeout=0.01)
+    assert not command.done()
+
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                1,
+                HCI_Reset_Command.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    assert (await command).status == HCI_ErrorCode.SUCCESS
+
+
+@pytest.mark.asyncio
 async def test_send_async_command() -> None:
     source = Source()
     sink = Sink(
@@ -268,7 +302,7 @@ async def test_send_async_command() -> None:
         HCI_Command_Status_Event(
             HCI_CommandStatus.PENDING,
             1,
-            HCI_Reset_Command.op_code,
+            HCI_LE_Terminate_BIG_Command.op_code,
         ),
     )
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import asyncio
 import struct
 
 # -----------------------------------------------------------------------------
@@ -152,6 +153,31 @@ async def test_set_volume_offset(vocs_client: VolumeOffsetControlServiceProxy):
     assert await vocs_client.volume_offset_state.read_value() == VolumeOffsetState(
         -255, 1
     )
+
+
+@pytest.mark.asyncio
+async def test_set_volume_offset_notifies_subscribers():
+    service = VolumeOffsetControlService()
+    devices = TwoDevices()
+    devices[0].add_service(VolumeControlService(included_services=[service]))
+    await devices.setup_connection()
+    devices.connections[0].encryption = 1
+
+    peer = device.Peer(devices.connections[1])
+    vcp_client = await peer.discover_service_and_create_proxy(VolumeControlServiceProxy)
+    included_services = await peer.discover_included_services(vcp_client.service_proxy)
+    await peer.discover_characteristics(service=included_services[0])
+    client = VolumeOffsetControlServiceProxy(included_services[0])
+
+    states = asyncio.Queue[VolumeOffsetState]()
+    await client.volume_offset_state.subscribe(states.put_nowait)
+
+    async with asyncio.timeout(2):
+        await client.volume_offset_control_point.write_value(
+            struct.pack('<BBh', SetVolumeOffsetOpCode.SET_VOLUME_OFFSET, 0, -10),
+            with_response=True,
+        )
+        assert await states.get() == VolumeOffsetState(-10, 1)
 
 
 @pytest.mark.asyncio

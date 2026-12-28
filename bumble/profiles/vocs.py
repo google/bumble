@@ -201,6 +201,7 @@ class VolumeOffsetControlService(TemplateService):
             permissions=Characteristic.Permissions.READ_REQUIRES_ENCRYPTION,
             value=CharacteristicValue(read=self.volume_offset_state.on_read),
         )
+        self.volume_offset_state.attribute = self.volume_offset_state_characteristic
 
         self.audio_location_characteristic: Characteristic[bytes] = Characteristic(
             uuid=GATT_AUDIO_LOCATION_CHARACTERISTIC,

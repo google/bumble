@@ -468,7 +468,9 @@ class DLC(utils.EventEmitter):
         self.rx_credits_threshold = RFCOMM_DEFAULT_CREDIT_THRESHOLD
         self.tx_max_frame_size = tx_max_frame_size
         self.tx_credits = tx_initial_credits
-        self.tx_buffer = b''
+        # A bytearray: appending and dropping sent bytes from the front are both
+        # amortized O(1), so a large write or many small ones stay linear.
+        self.tx_buffer = bytearray()
         self.state = DLC.State.INIT
         self.role = multiplexer.role
         self.c_r = 1 if self.role == Multiplexer.Role.INITIATOR else 0
@@ -677,13 +679,13 @@ class DLC(utils.EventEmitter):
                 self.rx_credits += rx_credits_needed
                 if self.tx_buffer and self.tx_credits > 0:
                     chunk += self.tx_buffer[: self.mtu - 1]
-                    self.tx_buffer = self.tx_buffer[len(chunk) - 1 :]
+                    del self.tx_buffer[: len(chunk) - 1]
                     tx_credit_spent = True
                 else:
                     tx_credit_spent = False
             else:
-                chunk = self.tx_buffer[: self.mtu]
-                self.tx_buffer = self.tx_buffer[len(chunk) :]
+                chunk = bytes(self.tx_buffer[: self.mtu])
+                del self.tx_buffer[: len(chunk)]
                 tx_credit_spent = True
 
             # Update the tx credits

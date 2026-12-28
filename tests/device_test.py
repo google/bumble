@@ -40,6 +40,7 @@ from bumble.device import (
     CigParameters,
     CisLink,
     Connection,
+    ConnectionParametersPreferences,
     Device,
     DeviceConfiguration,
     PeriodicAdvertisingParameters,
@@ -599,6 +600,9 @@ async def test_get_remote_le_features_failed():
     devices[0].host.on_hci_le_read_remote_features_complete_event = (
         on_hci_le_read_remote_features_complete_event
     )
+    devices[0].host.on_hci_le_read_all_remote_features_complete_event = (
+        on_hci_le_read_remote_features_complete_event
+    )
 
     with pytest.raises(HCI_Error):
         await asyncio.wait_for(
@@ -793,6 +797,59 @@ async def test_le_request_subrate():
     assert devices.connections[0].parameters.peripheral_latency == 2
     assert devices.connections[0].parameters.continuation_number == 1
     assert devices.connections[0].parameters.supervision_timeout == 20
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subrate_max, max_latency, accepted",
+    [(250, 1, True), (167, 2, False), (500, 1, False)],
+)
+async def test_le_subrate_max_latency_limit(subrate_max, max_latency, accepted):
+    # subrate_max * (max_latency + 1) must not exceed 500.
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    for update_subrate in (
+        devices[0].set_default_connection_subrate,
+        devices.connections[0].update_subrate,
+    ):
+        request = update_subrate(
+            subrate_min=1,
+            subrate_max=subrate_max,
+            max_latency=max_latency,
+            continuation_number=0,
+            supervision_timeout=32000,
+        )
+        if accepted:
+            await asyncio.wait_for(request, _TIMEOUT)
+            continue
+
+        with pytest.raises(HCI_Error) as error:
+            await asyncio.wait_for(request, _TIMEOUT)
+        assert (
+            error.value.error_code == hci.HCI_ErrorCode.INVALID_COMMAND_PARAMETERS_ERROR
+        )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_subrate_request_unknown_connection():
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    response = await devices[0].send_command(
+        hci.HCI_LE_Subrate_Request_Command(
+            connection_handle=devices.connections[0].handle + 1,
+            subrate_min=2,
+            subrate_max=2,
+            max_latency=2,
+            continuation_number=1,
+            supervision_timeout=2,
+        )
+    )
+
+    assert response.status == hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR
 
 
 # -----------------------------------------------------------------------------
@@ -1347,6 +1404,31 @@ async def test_classic_ssp_no_input_no_output_keyboard_fallback():
     )
     assert link_key0 is not None
     assert link_key0 == link_key1
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_initial_le_connection_parameters():
+    devices = TwoDevices()
+    for device in devices:
+        await device.power_on()
+
+    peripheral_connection = asyncio.get_running_loop().create_future()
+    devices[1].once(devices[1].EVENT_CONNECTION, peripheral_connection.set_result)
+    await devices[1].start_advertising(advertising_interval_min=1.0)
+    preferences = ConnectionParametersPreferences(
+        connection_interval_min=30.0,
+        connection_interval_max=30.0,
+        max_latency=3,
+        supervision_timeout=2000,
+    )
+    central = await devices[0].connect(
+        devices[1].random_address,
+        connection_parameters_preferences={hci.HCI_LE_1M_PHY: preferences},
+    )
+    peripheral = await asyncio.wait_for(peripheral_connection, _TIMEOUT)
+
+    assert peripheral.parameters == central.parameters
 
 
 # -----------------------------------------------------------------------------
