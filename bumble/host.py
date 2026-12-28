@@ -1114,6 +1114,8 @@ class Host(utils.EventEmitter):
                     f'0x{self.pending_command.op_code:X} but got '
                     f'0x{event.command_opcode:X}'
                 )
+                # Keep waiting for the response to the pending command
+                return
 
             self.pending_response.set_result(event)
         else:
