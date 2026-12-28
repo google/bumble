@@ -677,7 +677,7 @@ class Driver(common.Driver):
                 logger.debug(f"using patch {patch[0]}")
                 break
         else:
-            logger.warning("no valid patch found for rom version {rom_version}")
+            logger.warning(f"no valid patch found for rom version {rom_version}")
             return None
 
         # Append the config if there is one.
