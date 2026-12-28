@@ -1516,6 +1516,47 @@ async def test_eatt_write():
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
+async def test_eatt_prepare_write_queue_shared_across_bearers():
+    devices = await TwoDevices.create_with_connection()
+    devices[1].gatt_server.register_eatt()
+
+    characteristic1 = Characteristic(
+        '1234',
+        Characteristic.Properties.WRITE,
+        Characteristic.Permissions.WRITEABLE,
+    )
+    characteristic2 = Characteristic(
+        '5678',
+        Characteristic.Properties.WRITE,
+        Characteristic.Permissions.WRITEABLE,
+    )
+    devices[1].add_service(Service('ABCD', [characteristic1, characteristic2]))
+    clients = await gatt_client.Client.connect_eatt(devices.connections[0], count=2)
+
+    for client, characteristic, value in (
+        (clients[0], characteristic1, b'first'),
+        (clients[1], characteristic2, b'second'),
+    ):
+        response = await client.send_request(
+            att.ATT_Prepare_Write_Request(
+                attribute_handle=characteristic.handle,
+                value_offset=0,
+                part_attribute_value=value,
+            )
+        )
+        assert isinstance(response, att.ATT_Prepare_Write_Response)
+
+    # Losing one EATT bearer must not discard the client's shared prepare queue.
+    await clients[0].bearer.disconnect()
+
+    response = await clients[1].send_request(att.ATT_Execute_Write_Request(flags=1))
+    assert isinstance(response, att.ATT_Execute_Write_Response)
+    assert characteristic1.value == b'first'
+    assert characteristic2.value == b'second'
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
 async def test_eatt_notify():
     devices = await TwoDevices.create_with_connection()
     devices[1].gatt_server.register_eatt()
