@@ -217,13 +217,13 @@ async def test_connection_and_disconnection() -> None:
 async def test_disconnection_closes_both_sides(closers: tuple[int, ...]) -> None:
     devices = await test_utils.TwoDevices.create_with_connection()
 
-    accept_future: asyncio.Future[DLC] = asyncio.get_running_loop().create_future()
-    channel = Server(devices[0]).listen(acceptor=accept_future.set_result)
+    accepted: asyncio.Queue[DLC] = asyncio.Queue()
+    channel = Server(devices[0]).listen(acceptor=accepted.put_nowait)
 
     assert devices.connections[1]
     multiplexer = await Client(devices.connections[1]).start()
     initiator = await multiplexer.open_dlc(channel)
-    dlcs = (await accept_future, initiator)
+    dlcs = (await accepted.get(), initiator)
 
     # Both sides should be closed once, no matter which one disconnects
     close_events: list[int] = []
@@ -238,6 +238,43 @@ async def test_disconnection_closes_both_sides(closers: tuple[int, ...]) -> None
     for dlc in dlcs:
         assert dlc.state == DLC.State.DISCONNECTED
         assert not dlc.multiplexer.dlcs
+
+    # The same channel can be opened again
+    initiator = await asyncio.wait_for(multiplexer.open_dlc(channel), timeout=_TIMEOUT)
+    assert initiator.state == DLC.State.CONNECTED
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_simultaneous_disconnection_with_dm_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    devices = await test_utils.TwoDevices.create_with_connection()
+
+    accepted: asyncio.Queue[DLC] = asyncio.Queue()
+    channel = Server(devices[0]).listen(acceptor=accepted.put_nowait)
+
+    assert devices.connections[1]
+    multiplexer = await Client(devices.connections[1]).start()
+    dlc = await multiplexer.open_dlc(channel)
+    peer_dlc = await accepted.get()
+
+    # Like Android, answer a DISC with DM instead of UA while disconnecting
+    def on_disc_frame(_frame: RFCOMM_Frame) -> None:
+        assert peer_dlc.state == DLC.State.DISCONNECTING
+        peer_dlc.send_frame(RFCOMM_Frame.dm(c_r=1 - peer_dlc.c_r, dlci=peer_dlc.dlci))
+
+    monkeypatch.setattr(peer_dlc, 'on_disc_frame', on_disc_frame)
+
+    close_events: list[DLC] = []
+    dlc.on(dlc.EVENT_CLOSE, lambda: close_events.append(dlc))
+    await asyncio.wait_for(
+        asyncio.gather(dlc.disconnect(), peer_dlc.disconnect()), timeout=_TIMEOUT
+    )
+
+    assert close_events == [dlc]
+    assert dlc.state == DLC.State.DISCONNECTED
+    assert not multiplexer.dlcs
 
 
 # -----------------------------------------------------------------------------
