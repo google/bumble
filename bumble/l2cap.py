@@ -2107,7 +2107,8 @@ class LeCreditBasedChannel(utils.EventEmitter):
     out_sdu: bytes | None
     state: State
     connection: Connection
-    sink: Callable[[bytes], Any] | None
+    _sink: Callable[[bytes], Any] | None
+    _enqueued_rx_sdus: deque[bytes]
 
     EVENT_OPEN = "open"
     EVENT_CLOSE = "close"
@@ -2146,7 +2147,8 @@ class LeCreditBasedChannel(utils.EventEmitter):
         self.in_sdu_length = 0
         self.out_queue = deque()
         self.out_sdu = None
-        self.sink = None
+        self._sink = None
+        self._enqueued_rx_sdus = deque(maxlen=self.peer_max_credits or None)
         self.connected = False
         self.connection_result = None
         self.disconnection_result = None
@@ -2161,6 +2163,36 @@ class LeCreditBasedChannel(utils.EventEmitter):
             self.state = self.State.CONNECTED
         else:
             self.state = self.State.INIT
+
+    @property
+    def sink(self) -> Callable[[bytes], Any] | None:
+        return self._sink
+
+    @sink.setter
+    def sink(self, sink: Callable[[bytes], Any] | None) -> None:
+        self._sink = sink
+        if sink is None:
+            return
+        while self._enqueued_rx_sdus and self._sink is not None:
+            self._sink(self._enqueued_rx_sdus.popleft())
+        if self._sink is not None:
+            self._maybe_replenish_peer_credits()
+
+    def _maybe_replenish_peer_credits(self) -> None:
+        if (
+            self.state == self.State.CONNECTED
+            and self.peer_credits <= self.peer_credits_threshold
+            and self.peer_credits < self.peer_max_credits
+        ):
+            # The credits fell below the threshold, replenish them to the max
+            self.send_control_frame(
+                L2CAP_LE_Flow_Control_Credit(
+                    identifier=self.manager.next_identifier(self.connection),
+                    cid=self.source_cid,
+                    credits=self.peer_max_credits - self.peer_credits,
+                )
+            )
+            self.peer_credits = self.peer_max_credits
 
     def _change_state(self, new_state: State) -> None:
         logger.debug(f'{self} state change -> {color(new_state.name, "cyan")}')
@@ -2240,29 +2272,17 @@ class LeCreditBasedChannel(utils.EventEmitter):
             self.disconnection_result = None
 
     def on_pdu(self, pdu: bytes) -> None:
-        if self.sink is None:
-            logger.warning('received pdu without a sink')
-            return
-
         if self.state != self.State.CONNECTED:
             logger.warning('received PDU while not connected, dropping')
             return
 
-        # Manage the peer credits
+        # Manage the peer credits (defer replenishment while no sink is attached)
         if self.peer_credits == 0:
             logger.warning('received LE frame when peer out of credits')
         else:
             self.peer_credits -= 1
-            if self.peer_credits <= self.peer_credits_threshold:
-                # The credits fell below the threshold, replenish them to the max
-                self.send_control_frame(
-                    L2CAP_LE_Flow_Control_Credit(
-                        identifier=self.manager.next_identifier(self.connection),
-                        cid=self.source_cid,
-                        credits=self.peer_max_credits - self.peer_credits,
-                    )
-                )
-                self.peer_credits = self.peer_max_credits
+            if self._sink is not None:
+                self._maybe_replenish_peer_credits()
 
         # Check if this starts a new SDU
         if self.in_sdu is None:
@@ -2302,13 +2322,23 @@ class LeCreditBasedChannel(utils.EventEmitter):
             )
             return
 
-        # Send the SDU to the sink
-        logger.debug(f'SDU complete: 2+{len(self.in_sdu) - 2} bytes')
-        self.sink(self.in_sdu[2:])  # pylint: disable=not-callable
+        # Send the SDU to the sink, or queue it until a sink is attached
+        sdu = self.in_sdu[2:]
+        logger.debug(f'SDU complete: 2+{len(sdu)} bytes')
 
         # Prepare for a new SDU
         self.in_sdu = None
         self.in_sdu_length = 0
+
+        if self._sink is not None:
+            self._sink(sdu)
+        else:
+            if (
+                self._enqueued_rx_sdus.maxlen is not None
+                and len(self._enqueued_rx_sdus) >= self._enqueued_rx_sdus.maxlen
+            ):
+                logger.warning('received SDU queue is full, dropping oldest SDU')
+            self._enqueued_rx_sdus.append(sdu)
 
     def on_connection_response(
         self, response: L2CAP_LE_Credit_Based_Connection_Response

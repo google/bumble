@@ -1247,6 +1247,173 @@ async def test_invalid_sdu_length(sdu_length: int, payload_length: int):
 
 
 # -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_coc_buffers_sdus_before_sink():
+    devices = await TwoDevices.create_with_connection()
+
+    server_channels = asyncio.Queue[l2cap.LeCreditBasedChannel]()
+    server = devices[1].create_l2cap_server(
+        spec=l2cap.LeCreditBasedChannelSpec(max_credits=4, mtu=100, mps=50),
+        handler=server_channels.put_nowait,
+    )
+    assert (connection := devices.connections[0])
+    client = await connection.create_l2cap_channel(
+        spec=l2cap.LeCreditBasedChannelSpec(server.psm)
+    )
+    server_channel = await server_channels.get()
+
+    # Send a zero-length SDU, a single-PDU SDU, and a multi-PDU SDU (2+60=62 > mps=50)
+    # before attaching a sink. Total = 4 PDUs, exhausting all 4 initial credits.
+    multi_pdu_payload = bytes(range(60))
+    client.send_pdu(bytes(2))
+    client.write(b'hello')
+    await async_barrier()
+    client.write(multi_pdu_payload)
+    await async_barrier()
+
+    # Credits must be consumed and not replenished while no sink is attached.
+    assert server_channel.peer_credits == 0
+
+    received = asyncio.Queue[bytes]()
+    server_channel.sink = received.put_nowait
+
+    assert received.get_nowait() == b''
+    assert received.get_nowait() == b'hello'
+    assert received.get_nowait() == multi_pdu_payload
+    assert server_channel.peer_credits == 4
+
+    # Subsequent SDUs continue flowing after credits are replenished.
+    client.write(b'after')
+    assert await asyncio.wait_for(received.get(), timeout=1.0) == b'after'
+    await client.disconnect()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_coc_buffers_partial_sdu_before_sink():
+    devices = await TwoDevices.create_with_connection()
+
+    server_channels = asyncio.Queue[l2cap.LeCreditBasedChannel]()
+    server = devices[1].create_l2cap_server(
+        spec=l2cap.LeCreditBasedChannelSpec(max_credits=1, mtu=100, mps=50),
+        handler=server_channels.put_nowait,
+    )
+    assert (connection := devices.connections[0])
+    client = await connection.create_l2cap_channel(
+        spec=l2cap.LeCreditBasedChannelSpec(server.psm)
+    )
+    server_channel = await server_channels.get()
+
+    payload = bytes(range(60))
+    client.write(payload)
+    await async_barrier()
+
+    # Only the first PDU fits in the single credit; the rest wait for a sink.
+    assert server_channel.peer_credits == 0
+    assert server_channel.in_sdu is not None
+
+    received = asyncio.Queue[bytes]()
+    server_channel.sink = received.put_nowait
+
+    assert await asyncio.wait_for(received.get(), timeout=1.0) == payload
+    await asyncio.wait_for(client.drain(), timeout=1.0)
+    await client.disconnect()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_coc_sink_detached_mid_flush():
+    devices = await TwoDevices.create_with_connection()
+
+    server_channels = asyncio.Queue[l2cap.LeCreditBasedChannel]()
+    server = devices[1].create_l2cap_server(
+        spec=l2cap.LeCreditBasedChannelSpec(max_credits=2, mtu=50, mps=50),
+        handler=server_channels.put_nowait,
+    )
+    assert (connection := devices.connections[0])
+    client = await connection.create_l2cap_channel(
+        spec=l2cap.LeCreditBasedChannelSpec(server.psm)
+    )
+    server_channel = await server_channels.get()
+
+    client.write(b'first')
+    await client.drain()
+    client.write(b'second')
+    await async_barrier()
+    assert server_channel.peer_credits == 0
+
+    first_batch: list[bytes] = []
+
+    def take_one(sdu: bytes) -> None:
+        first_batch.append(sdu)
+        server_channel.sink = None
+
+    server_channel.sink = take_one
+    assert first_batch == [b'first']
+    assert server_channel.peer_credits == 0
+
+    second_batch: list[bytes] = []
+    server_channel.sink = second_batch.append
+    assert second_batch == [b'second']
+    assert server_channel.peer_credits == 2
+    await client.disconnect()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_coc_flushes_buffered_sdu_after_disconnect():
+    devices = await TwoDevices.create_with_connection()
+
+    server_channels = asyncio.Queue[l2cap.LeCreditBasedChannel]()
+    server = devices[1].create_l2cap_server(
+        spec=l2cap.LeCreditBasedChannelSpec(max_credits=2),
+        handler=server_channels.put_nowait,
+    )
+    assert (connection := devices.connections[0])
+    client = await connection.create_l2cap_channel(
+        spec=l2cap.LeCreditBasedChannelSpec(server.psm)
+    )
+    server_channel = await server_channels.get()
+
+    client.write(b'bye')
+    await client.drain()
+    await async_barrier()
+    await client.disconnect()
+    assert server_channel.state == l2cap.LeCreditBasedChannel.State.DISCONNECTED
+
+    with mock.patch.object(server_channel, 'send_control_frame') as send_ctrl:
+        received: list[bytes] = []
+        server_channel.sink = received.append
+
+    assert received == [b'bye']
+    send_ctrl.assert_not_called()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_le_coc_client_buffers_immediate_server_sdu():
+    devices = await TwoDevices.create_with_connection()
+
+    def on_coc(channel: l2cap.LeCreditBasedChannel) -> None:
+        channel.write(b'greeting')
+
+    server = devices[1].create_l2cap_server(
+        spec=l2cap.LeCreditBasedChannelSpec(),
+        handler=on_coc,
+    )
+    assert (connection := devices.connections[0])
+    client = await connection.create_l2cap_channel(
+        spec=l2cap.LeCreditBasedChannelSpec(server.psm)
+    )
+    await async_barrier()
+
+    received: list[bytes] = []
+    client.sink = received.append
+    assert received == [b'greeting']
+    await client.disconnect()
+
+
+# -----------------------------------------------------------------------------
 async def run():
     test_helpers()
     await test_basic_connection()
