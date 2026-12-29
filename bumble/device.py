@@ -4096,16 +4096,16 @@ class Device(utils.CompositeEventEmitter):
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise core.TimeoutError()
-            try:
-                return await self._connect_classic_once(peer_address, remaining)
-            except core.ConnectionError as error:
-                if error.error_code != hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR:
-                    raise
-                logger.debug(f'page timeout connecting to {peer_address}, retrying')
+            connection = await self._connect_classic_once(peer_address, remaining)
+            if connection is not None:
+                return connection
+            logger.debug(f'page timeout connecting to {peer_address}, retrying')
 
     async def _connect_classic_once(
         self, peer_address: hci.Address, timeout: float | None
-    ) -> Connection:
+    ) -> Connection | None:
+        """Page `peer_address` once. Return None if the page timed out."""
+
         def on_connection(connection):
             if (
                 # match BR/EDR connection event against peer address
@@ -4120,10 +4120,15 @@ class Device(utils.CompositeEventEmitter):
                 error.transport == PhysicalTransport.BR_EDR
                 and error.peer_address == peer_address
             ):
-                pending_connection.set_exception(error)
+                if error.error_code == hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR:
+                    pending_connection.set_result(None)
+                else:
+                    pending_connection.set_exception(error)
 
         # Create a future so that we can wait for the connection result
-        pending_connection = asyncio.get_running_loop().create_future()
+        pending_connection: asyncio.Future[Connection | None] = (
+            asyncio.get_running_loop().create_future()
+        )
         self.on(self.EVENT_CONNECTION, on_connection)
         self.on(self.EVENT_CONNECTION_FAILURE, on_connection_failure)
 
@@ -4164,21 +4169,29 @@ class Device(utils.CompositeEventEmitter):
                     asyncio.shield(pending_connection), timeout
                 )
             except TimeoutError:
-                try:
-                    await self.send_sync_command(
-                        hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
-                    )
-                except hci.HCI_Error as error:
-                    # The page ended on its own just before the cancel, so the
-                    # Connection Complete event is already on its way.
-                    logger.debug(f'connection cancel not needed: {error}')
+                response = await self.send_sync_command_raw(
+                    hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
+                )
+                status = response.return_parameters.status
+                # The last two mean the page ended just before the cancel, so the
+                # Connection Complete event is already on its way (Vol 4, Part E,
+                # 7.1.7).
+                if status not in (
+                    hci.HCI_ErrorCode.SUCCESS,
+                    hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR,
+                    hci.HCI_ErrorCode.CONNECTION_ALREADY_EXISTS_ERROR,
+                ):
+                    raise hci.HCI_Error(status)
 
                 try:
-                    return await utils.cancel_on_event(
+                    connection = await utils.cancel_on_event(
                         self, Device.EVENT_FLUSH, pending_connection
                     )
                 except core.ConnectionError as error:
                     raise core.TimeoutError() from error
+                if connection is None:
+                    raise core.TimeoutError()
+                return connection
         finally:
             self.remove_listener(self.EVENT_CONNECTION, on_connection)
             self.remove_listener(self.EVENT_CONNECTION_FAILURE, on_connection_failure)

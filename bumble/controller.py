@@ -2053,11 +2053,16 @@ class Controller:
             def on_page_timeout() -> None:
                 if not future.done():
                     self.classic_connections.pop(command.bd_addr, None)
+                    # A late LMP response must not find the finished future.
+                    self.classic_pending_commands[command.bd_addr].pop(
+                        lmp.Opcode.LMP_HOST_CONNECTION_REQ, None
+                    )
                     future.set_result(hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR)
 
-            asyncio.get_running_loop().call_later(
+            timer = asyncio.get_running_loop().call_later(
                 self.classic_page_timeout * 0.000625, on_page_timeout
             )
+            future.add_done_callback(lambda _: timer.cancel())
         return None
 
     def on_hci_create_connection_cancel_command(
@@ -2077,6 +2082,9 @@ class Controller:
 
         # The Connection Complete event that follows reports the cancellation.
         self.classic_connections.pop(command.bd_addr, None)
+        self.classic_pending_commands[command.bd_addr].pop(
+            lmp.Opcode.LMP_HOST_CONNECTION_REQ
+        )
         future.set_result(hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR)
         return hci.HCI_StatusAndAddressReturnParameters(
             status=hci.HCI_ErrorCode.SUCCESS, bd_addr=command.bd_addr
@@ -3484,15 +3492,6 @@ class Controller:
         See Bluetooth spec Vol 4, Part E - 7.8.17 LE Remove Device From Filter Accept
         List Command
         '''
-        return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
-
-    def on_hci_write_page_timeout_command(
-        self, command: hci.HCI_Write_Page_Timeout_Command
-    ) -> hci.HCI_StatusReturnParameters:
-        '''
-        See Bluetooth spec Vol 4, Part E - 7.3.16 Write Page Timeout Command
-        '''
-        self.classic_page_timeout = command.page_timeout
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
     def on_hci_write_scan_enable_command(
