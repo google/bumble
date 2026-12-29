@@ -24,9 +24,10 @@ from unittest import mock
 
 import pytest
 
-from bumble import gatt, hci, smp, utils
+from bumble import core, gatt, hci, smp, utils
 from bumble.core import (
     AdvertisingData,
+    CommandTimeoutError,
     InvalidStateError,
     OutOfResourcesError,
     PhysicalTransport,
@@ -61,10 +62,10 @@ from bumble.hci import (
     OwnAddressType,
     Role,
 )
-from bumble.host import DataPacketQueue, Host
+from bumble.host import DataPacketQueue, Host, TransportLostError
 from bumble.keys import MemoryKeyStore, PairingKeys
 from bumble.pairing import PairingConfig, PairingDelegate
-from bumble.testing.test_utils import TwoDevices, async_barrier
+from bumble.testing.test_utils import Devices, TwoDevices, async_barrier
 
 # -----------------------------------------------------------------------------
 # Constants
@@ -1943,6 +1944,475 @@ async def test_le_set_privacy_mode():
             privacy_mode=hci.HCI_LE_Set_Privacy_Mode_Command.PrivacyMode.DEVICE_PRIVACY_MODE,
         )
     )
+
+
+# -----------------------------------------------------------------------------
+async def _powered_on_devices(count: int = 2) -> Devices:
+    devices = Devices(count)
+    for device in devices.devices:
+        await device.power_on()
+    return devices
+
+
+async def _advertise_silently(device: Device) -> None:
+    '''Accept connections, but leave it to the test to decide when they happen.'''
+    await device.start_advertising(
+        advertising_interval_min=60000.0, advertising_interval_max=60000.0
+    )
+    await async_barrier()
+
+
+async def _check_can_connect_le(devices: Devices) -> None:
+    '''Check that earlier attempts left nothing behind and that a new one succeeds.'''
+    await async_barrier()
+    assert not devices[0].is_le_connecting
+    assert devices[0].connect_own_address_type is None
+    assert devices.controllers[0].pending_le_connection is None
+    for device, controller in zip(devices.devices, devices.controllers):
+        assert not device.connections
+        assert not controller.le_connections
+
+    await devices[1].start_advertising(advertising_interval_min=1.0)
+    async with asyncio.timeout(1.0):
+        connection = await devices[0].connect_le(devices[1].random_address)
+    assert devices[0].connections == {connection.handle: connection}
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize('extended', (False, True))
+@pytest.mark.parametrize(
+    'timeout, external_timeout, error',
+    ((0.01, None, core.TimeoutError), (None, 0.01, TimeoutError)),
+)
+@pytest.mark.asyncio
+async def test_connect_le_timeout(extended, timeout, external_timeout, error) -> None:
+    '''The peer isn't there: give up, then try again when it is.'''
+    devices = Devices(2)
+    controller = devices.controllers[0]
+    if extended:
+        controller.supported_commands = {
+            *controller.supported_commands,
+            hci.HCI_LE_EXTENDED_CREATE_CONNECTION_COMMAND,
+        }
+    for device in devices.devices:
+        await device.power_on()
+
+    host = devices[0].host
+    with mock.patch.object(host, 'on_hci_packet', wraps=host.on_hci_packet) as spy:
+        with pytest.raises(error):
+            async with asyncio.timeout(external_timeout):
+                await devices[0].connect_le(devices[1].random_address, timeout=timeout)
+
+    # The controller responds to the command first, then ends the connection attempt
+    response, event = (call.args[0] for call in spy.call_args_list[-2:])
+    assert response.command_opcode == hci.HCI_LE_CREATE_CONNECTION_CANCEL_COMMAND
+    assert response.return_parameters.status == HCI_SUCCESS
+    assert event.status == hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR
+
+    await _check_can_connect_le(devices)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    'timeout, external_timeout', ((0.01, None), (None, 0.01), (0.01, 0.02))
+)
+@pytest.mark.asyncio
+async def test_connect_le_timeout_too_late(timeout, external_timeout) -> None:
+    '''The peer connects just before the controller is told to give up.'''
+    devices = await _powered_on_devices()
+    await _advertise_silently(devices[1])
+    controller = devices.controllers[0]
+    cancel = controller.on_hci_le_create_connection_cancel_command
+    responses = []
+    connected = asyncio.Event()
+
+    def cancel_too_late(command):
+        # It's too late to cancel, but the event that says why is still on its way
+        pending = controller.pending_le_connection
+        controller.pending_le_connection = None
+
+        def connect():
+            controller.pending_le_connection = pending
+            controller.create_le_connection(devices[1].random_address)
+            connected.set()
+
+        if pending:
+            asyncio.get_running_loop().call_later(0.02, connect)
+        responses.append(cancel(command))
+        return responses[-1]
+
+    with mock.patch.object(
+        controller, 'on_hci_le_create_connection_cancel_command', cancel_too_late
+    ):
+        connect_le = devices[0].connect_le(devices[1].random_address, timeout=timeout)
+        if external_timeout is None:
+            connection = await connect_le
+            assert devices[0].connections == {connection.handle: connection}
+            await connection.disconnect()
+        else:
+            # Nobody gets the connection, so it can't stay up
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(external_timeout):
+                    await connect_le
+
+    assert connected.is_set()
+    assert responses[0].status == hci.HCI_ErrorCode.COMMAND_DISALLOWED_ERROR
+    await _check_can_connect_le(devices)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize('peer_connects', (False, True))
+@pytest.mark.asyncio
+async def test_connect_le_cancelled_at_any_point(peer_connects) -> None:
+    '''Whenever the caller is cancelled, nothing is left behind.'''
+    saw_before_send = False
+    saw_after_send = False
+    for steps in range(30):
+        devices = await _powered_on_devices()
+        devices[0].command_timeout = 0.05
+        await _advertise_silently(devices[1])
+        controller = devices.controllers[0]
+        create = controller.on_hci_le_create_connection_command
+
+        def connect(command):
+            if peer_connects and controller.pending_le_connection:
+                controller.create_le_connection(command.peer_address)
+
+        create_sent = False
+
+        def create_and_connect(command):
+            nonlocal create_sent
+            create_sent = True
+            create(command)
+            asyncio.get_running_loop().call_soon(connect, command)
+
+        with mock.patch.object(
+            controller, 'on_hci_le_create_connection_command', create_and_connect
+        ):
+            # Keep the HCI queue busy, so that cancelling may also come before sending
+            other_command = asyncio.create_task(
+                devices[0].send_sync_command(hci.HCI_Read_BD_ADDR_Command())
+            )
+            task = asyncio.create_task(devices[0].connect_le(devices[1].random_address))
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            saw_before_send |= not create_sent
+            saw_after_send |= create_sent
+            if not task.cancel():
+                break  # Already connected
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1.0)
+            await other_command
+        await _check_can_connect_le(devices)
+
+    # Verify both cancelling before send and cancelling after send were exercised.
+    assert saw_before_send
+    assert saw_after_send
+    assert task.cancelled() != peer_connects
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_reset() -> None:
+    '''The controller stops responding, and has to be reset.'''
+    devices = await _powered_on_devices()
+    devices[0].command_timeout = 0.05
+
+    with mock.patch.object(
+        devices.controllers[0],
+        'on_hci_le_create_connection_cancel_command',
+        return_value=None,
+    ) as cancel:
+        # Giving up doesn't depend on a response from the controller
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(1.0), asyncio.timeout(0.01) as external_timeout:
+                await devices[0].connect_le(devices[1].random_address)
+        assert external_timeout.expired()
+        await async_barrier()
+        assert not devices[0].listeners(Device.EVENT_FLUSH)
+        await devices[0].reset()
+
+        # A reset ends a connection attempt, so there's nothing to cancel
+        task = asyncio.create_task(devices[0].connect_le(devices[1].random_address))
+        await async_barrier()
+        await async_barrier()
+        assert devices.controllers[0].pending_le_connection
+        await devices[0].reset()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1.0)
+        cancel.assert_called_once()
+
+    await _check_can_connect_le(devices)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_while_busy() -> None:
+    '''Whatever else happens in the meantime, get the connection that was asked for.'''
+    devices = await _powered_on_devices(3)
+    device = devices[0]
+    peer_address = devices[1].random_address
+
+    # The first call only finds its peer after the second one has started
+    found = asyncio.Event()
+
+    async def find_peer_by_name(*_):
+        await found.wait()
+        return peer_address
+
+    with mock.patch.object(device, 'find_peer_by_name', find_peer_by_name):
+        other_task = asyncio.create_task(device.connect_le('some name'))
+        await asyncio.sleep(0)
+        task = asyncio.create_task(device.connect_le(peer_address))
+        await asyncio.sleep(0)
+        found.set()
+        for other_call in (other_task, device.connect_le(peer_address)):
+            with pytest.raises(InvalidStateError):
+                await other_call
+
+    # None of these are about the pending connection
+    await device.start_advertising(advertising_interval_min=1.0)
+    await devices[2].connect_le(device.random_address)
+    device.emit(
+        device.EVENT_CONNECTION,
+        mock.Mock(transport=PhysicalTransport.BR_EDR, role=Role.CENTRAL),
+    )
+    for transport, error_code in (
+        (PhysicalTransport.LE, hci.HCI_ErrorCode.ADVERTISING_TIMEOUT_ERROR),
+        (PhysicalTransport.BR_EDR, hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR),
+    ):
+        device.on_connection_failure(transport, peer_address, error_code)
+    await async_barrier()
+    assert not task.done()
+
+    await devices[1].start_advertising(advertising_interval_min=1.0)
+    connection = await asyncio.wait_for(task, 1.0)
+    assert connection.role == Role.CENTRAL
+    assert connection.peer_address == peer_address
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_cancelled_while_queued_does_not_stall() -> None:
+    '''Cancelling before LE Create Connection is sent must not stall for command_timeout.'''
+    devices = await _powered_on_devices()
+    controller = devices.controllers[0]
+    first_sent = asyncio.Event()
+    original_read_bd_addr = controller.on_hci_read_bd_addr_command
+
+    def hold_first_command(_command):
+        first_sent.set()
+        return None
+
+    with mock.patch.object(
+        controller, 'on_hci_read_bd_addr_command', side_effect=hold_first_command
+    ):
+        blocking_cmd = asyncio.create_task(
+            devices[0].send_sync_command(hci.HCI_Read_BD_ADDR_Command())
+        )
+        await asyncio.wait_for(first_sent.wait(), timeout=1.0)
+
+        # connect_le is queued behind blocking_cmd with the default 10s command_timeout.
+        connect_task = asyncio.create_task(
+            devices[0].connect_le(devices[1].random_address)
+        )
+        await asyncio.sleep(0)
+        assert controller.pending_le_connection is None
+
+        connect_task.cancel()
+        # Complete blocking_cmd so Cancel can proceed immediately.
+        controller.send_hci_packet(
+            hci.HCI_Command_Complete_Event(
+                1,
+                hci.HCI_READ_BD_ADDR_COMMAND,
+                original_read_bd_addr(hci.HCI_Read_BD_ADDR_Command()),
+            )
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(connect_task, timeout=1.0)
+        await blocking_cmd
+
+    await _check_can_connect_le(devices)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_timeout_propagates_cancel_errors() -> None:
+    '''Dead controller or lost transport during timeout cleanup must not look like peer timeout.'''
+    # Case 1: Controller never answers LE Create Connection Cancel -> CommandTimeoutError.
+    devices = await _powered_on_devices()
+    devices[0].command_timeout = 0.05
+    with mock.patch.object(
+        devices.controllers[0],
+        'on_hci_le_create_connection_cancel_command',
+        return_value=None,
+    ):
+        with pytest.raises(CommandTimeoutError):
+            await devices[0].connect_le(devices[1].random_address, timeout=0.01)
+
+    # Case 2: Transport lost while cancelling -> TransportLostError.
+    devices2 = await _powered_on_devices()
+    devices2[0].command_timeout = 0.5
+
+    def lose_transport(_command):
+        devices2[0].host.on_transport_lost()
+        return None
+
+    with mock.patch.object(
+        devices2.controllers[0],
+        'on_hci_le_create_connection_cancel_command',
+        side_effect=lose_transport,
+    ):
+        with pytest.raises(TransportLostError):
+            await devices2[0].connect_le(devices2[1].random_address, timeout=0.01)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_cancel_disconnect_error_suppressed() -> None:
+    '''An error disconnecting a raced link on external cancel must not mask CancelledError.'''
+    devices = await _powered_on_devices()
+    await _advertise_silently(devices[1])
+    controller = devices.controllers[0]
+    cancel = controller.on_hci_le_create_connection_cancel_command
+
+    def cancel_too_late(command):
+        pending = controller.pending_le_connection
+        controller.pending_le_connection = None
+
+        def connect():
+            controller.pending_le_connection = pending
+            controller.create_le_connection(devices[1].random_address)
+
+        if pending:
+            asyncio.get_running_loop().call_later(0.02, connect)
+        return cancel(command)
+
+    with (
+        mock.patch.object(
+            controller, 'on_hci_le_create_connection_cancel_command', cancel_too_late
+        ),
+        mock.patch.object(
+            devices[0],
+            'disconnect',
+            side_effect=hci.HCI_Error(
+                hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR
+            ),
+        ) as disconnect_mock,
+    ):
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await devices[0].connect_le(devices[1].random_address, timeout=None)
+        disconnect_mock.assert_awaited_once()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_cancelled_during_create_then_reset() -> None:
+    '''Reset during early-cancel cleanup aborts the wait via EVENT_FLUSH.'''
+    devices = await _powered_on_devices()
+    devices[0].command_timeout = 1.0
+    controller = devices.controllers[0]
+    create_seen = asyncio.Event()
+    cancel_seen = asyncio.Event()
+
+    def intercept_create(command):
+        controller.pending_le_connection = command
+        create_seen.set()
+        asyncio.get_running_loop().call_later(
+            0.01,
+            controller._send_hci_command_status,
+            hci.HCI_COMMAND_STATUS_PENDING,
+            command.op_code,
+        )
+
+    def drop_complete_on_cancel(_command):
+        controller.pending_le_connection = None
+        cancel_seen.set()
+        # Simulate controller replying SUCCESS to Cancel, while reset() drops the
+        # subsequent LE Connection Complete event.
+        return hci.HCI_StatusReturnParameters(HCI_SUCCESS)
+
+    with (
+        mock.patch.object(
+            controller,
+            'on_hci_le_create_connection_command',
+            side_effect=intercept_create,
+        ),
+        mock.patch.object(
+            controller,
+            'on_hci_le_create_connection_cancel_command',
+            side_effect=drop_complete_on_cancel,
+        ),
+    ):
+        task = asyncio.create_task(devices[0].connect_le(devices[1].random_address))
+        await asyncio.wait_for(create_seen.wait(), timeout=1.0)
+        # Cancel before Create Connection Command Status finishes returning to connect_le.
+        task.cancel()
+        await asyncio.wait_for(cancel_seen.wait(), timeout=1.0)
+        await async_barrier()
+        await asyncio.wait_for(devices[0].reset(), timeout=0.5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=0.2)
+
+    await _check_can_connect_le(devices)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_timeout_missing_cancel_complete_raises_command_timeout() -> (
+    None
+):
+    '''Missing LE Connection Complete after Cancel raises CommandTimeoutError.'''
+    devices = await _powered_on_devices()
+    devices[0].command_timeout = 0.05
+    controller = devices.controllers[0]
+
+    def cancel_without_event(_command):
+        controller.pending_le_connection = None
+        return hci.HCI_StatusReturnParameters(HCI_SUCCESS)
+
+    with mock.patch.object(
+        controller,
+        'on_hci_le_create_connection_cancel_command',
+        side_effect=cancel_without_event,
+    ):
+        with pytest.raises(CommandTimeoutError):
+            await devices[0].connect_le(devices[1].random_address, timeout=0.01)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connect_le_timeout_cancel_queued_behind_hung_command() -> None:
+    '''Cancel queued on a busy command semaphore is bounded by command_timeout.'''
+    devices = await _powered_on_devices()
+    devices[0].command_timeout = 0.05
+    controller = devices.controllers[0]
+    read_seen = asyncio.Event()
+
+    def hang_read(_command):
+        read_seen.set()
+        return None
+
+    with mock.patch.object(
+        controller, 'on_hci_read_bd_addr_command', side_effect=hang_read
+    ):
+        connect_task = asyncio.create_task(
+            devices[0].connect_le(devices[1].random_address, timeout=0.03)
+        )
+        await async_barrier()
+        await async_barrier()
+        # Hold the HCI command semaphore with a command that never completes
+        # (using Host directly so it has no response_timeout).
+        hung_cmd = asyncio.create_task(
+            devices[0].host.send_sync_command(hci.HCI_Read_BD_ADDR_Command())
+        )
+        await asyncio.wait_for(read_seen.wait(), timeout=1.0)
+        with pytest.raises(CommandTimeoutError):
+            await asyncio.wait_for(connect_task, timeout=0.5)
+        hung_cmd.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hung_cmd
 
 
 # -----------------------------------------------------------------------------

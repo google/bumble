@@ -26,7 +26,7 @@ import json
 import logging
 import secrets
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import (
@@ -3920,18 +3920,35 @@ class Device(utils.CompositeEventEmitter):
                 peer_address
             )  # TODO: timeout
 
+        # Looking up the peer may have let another call in: check again, then claim.
+        if self.is_le_connecting:
+            raise InvalidStateError('connection already pending')
+
         def on_connection(connection):
-            pending_connection.set_result(connection)
+            if (
+                connection.transport == PhysicalTransport.LE
+                and connection.role == hci.Role.CENTRAL
+                and not pending_connection.done()
+            ):
+                pending_connection.set_result(connection)
 
         def on_connection_failure(error: core.ConnectionError):
-            pending_connection.set_exception(error)
+            if (
+                error.transport == PhysicalTransport.LE
+                # That one is for directed advertising
+                and error.error_code != hci.HCI_ErrorCode.ADVERTISING_TIMEOUT_ERROR
+                and not pending_connection.done()
+            ):
+                pending_connection.set_exception(error)
 
         # Create a future so that we can wait for the connection result
         pending_connection = asyncio.get_running_loop().create_future()
         self.on(self.EVENT_CONNECTION, on_connection)
         self.on(self.EVENT_CONNECTION_FAILURE, on_connection_failure)
+        utils.cancel_on_event(self, Device.EVENT_FLUSH, pending_connection)
 
         try:
+            self.le_connecting = True
             # Tell the controller to connect
             if connection_parameters_preferences is None:
                 connection_parameters_preferences = {
@@ -4040,33 +4057,71 @@ class Device(utils.CompositeEventEmitter):
                 )
 
             # Wait for the connection process to complete
-            self.le_connecting = True
-
-            if timeout is None:
-                return await utils.cancel_on_event(
-                    self, Device.EVENT_FLUSH, pending_connection
-                )
-
-            try:
-                return await asyncio.wait_for(
-                    asyncio.shield(pending_connection), timeout
-                )
-            except TimeoutError:
-                await self.send_sync_command(
-                    hci.HCI_LE_Create_Connection_Cancel_Command()
-                )
-
-                try:
-                    return await utils.cancel_on_event(
-                        self, Device.EVENT_FLUSH, pending_connection
-                    )
-                except core.ConnectionError as error:
-                    raise core.TimeoutError() from error
+            # (unlike `wait_for`, `wait` leaves the future alone when interrupted)
+            await asyncio.wait([pending_connection], timeout=timeout)
+            if pending_connection.done():
+                return pending_connection.result()
+            if connection := await self._cancel_le_connection(pending_connection):
+                return connection
+            raise core.TimeoutError()
+        except asyncio.CancelledError:
+            # Nobody is going to use this connection, so don't leave it behind.
+            # Note: a second cancellation while cleanup is in progress aborts
+            # cleanup and re-raises immediately, which may leave the controller
+            # initiating until reset or the peer connects.
+            with suppress(Exception):
+                if connection := await self._cancel_le_connection(pending_connection):
+                    async with asyncio.timeout(self.command_timeout):
+                        await connection.disconnect()
+            raise
         finally:
             self.remove_listener(self.EVENT_CONNECTION, on_connection)
             self.remove_listener(self.EVENT_CONNECTION_FAILURE, on_connection_failure)
+            pending_connection.cancel()
             self.le_connecting = False
             self.connect_own_address_type = None
+
+    async def _cancel_le_connection(
+        self, pending_connection: asyncio.Future[Connection]
+    ) -> Connection | None:
+        '''
+        Cancel a pending LE connection and wait until the controller is done with it.
+
+        Returns the connection if it was established before it could be cancelled,
+        or None if the connection attempt failed or was cancelled.
+        '''
+        if not pending_connection.done():
+            try:
+                async with asyncio.timeout(self.command_timeout):
+                    await self.cancel_connection()
+            except TimeoutError as error:
+                raise CommandTimeoutError() from error
+            except hci.HCI_Error:
+                # No connection is pending on the controller: either it was never
+                # started or it already completed and the event is still in transit.
+                # Allow a brief grace period for an in-transit event without
+                # stalling for command_timeout.
+                await asyncio.wait(
+                    [pending_connection],
+                    timeout=min(0.1, self.command_timeout),
+                )
+                if not pending_connection.done():
+                    return None
+            else:
+                # What ends a connection attempt is an LE Connection Complete event,
+                # not the response to the command (see Vol 4, Part E - 7.8.12 and
+                # 7.8.13).
+                done, _ = await asyncio.wait(
+                    [pending_connection], timeout=self.command_timeout
+                )
+                if not done:
+                    raise CommandTimeoutError()
+
+        try:
+            return pending_connection.result()
+        except core.ConnectionError as error:
+            logger.debug(f'LE connection cancelled: {error!r}')
+            return None
 
     async def connect_classic(
         self,

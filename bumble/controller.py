@@ -1224,6 +1224,7 @@ class Controller:
         peripheral_latency: int,
         supervision_timeout: int,
         central_clock_accuracy: int,
+        status: hci.HCI_ErrorCode = hci.HCI_ErrorCode.SUCCESS,
     ) -> None:
         '''
         Send an LE Enhanced Connection Complete event if the host has unmasked it,
@@ -1234,7 +1235,7 @@ class Controller:
         ):
             self.send_hci_packet(
                 hci.HCI_LE_Enhanced_Connection_Complete_Event(
-                    status=hci.HCI_ErrorCode.SUCCESS,
+                    status=status,
                     connection_handle=connection_handle,
                     role=role,
                     peer_address_type=peer_address.address_type,
@@ -1250,7 +1251,7 @@ class Controller:
         else:
             self.send_hci_packet(
                 hci.HCI_LE_Connection_Complete_Event(
-                    status=hci.HCI_ErrorCode.SUCCESS,
+                    status=status,
                     connection_handle=connection_handle,
                     role=role,
                     peer_address_type=peer_address.address_type,
@@ -3061,6 +3062,7 @@ class Controller:
         See Bluetooth spec Vol 4, Part E - 7.3.2 Reset Command
         '''
         # TODO: cleanup what needs to be reset
+        self.pending_le_connection = None
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
     def on_hci_write_local_name_command(
@@ -3891,6 +3893,24 @@ class Controller:
         '''
         See Bluetooth spec Vol 4, Part E - 7.8.13 LE Create Connection Cancel Command
         '''
+        if self.pending_le_connection is None:
+            return hci.HCI_StatusReturnParameters(
+                hci.HCI_ErrorCode.COMMAND_DISALLOWED_ERROR
+            )
+        self.pending_le_connection = None
+        # Complete the command before delivering LE Connection Complete.
+        asyncio.get_running_loop().call_soon(
+            lambda: self.send_le_connection_complete_event(
+                status=hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR,
+                connection_handle=0,
+                role=hci.Role.CENTRAL,
+                peer_address=hci.Address.ANY,
+                connection_interval=0,
+                peripheral_latency=0,
+                supervision_timeout=0,
+                central_clock_accuracy=0,
+            )
+        )
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
     def on_hci_le_extended_create_connection_command(
