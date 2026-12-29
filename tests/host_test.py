@@ -16,6 +16,7 @@
 # Imports
 # -----------------------------------------------------------------------------
 import asyncio
+import gc
 import logging
 import unittest
 import unittest.mock
@@ -292,6 +293,394 @@ async def test_response_to_other_command_is_ignored() -> None:
         )
     )
     assert (await command).status == HCI_ErrorCode.SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_send_command_cancelled_preserves_flow_control() -> None:
+    source = Source()
+    sent_commands: list[hci.HCI_Command] = []
+    packet_sent = asyncio.Event()
+
+    class RecordingSink:
+        def on_packet(self, packet: bytes) -> None:
+            parsed = hci.HCI_Packet.from_bytes(packet)
+            assert isinstance(parsed, hci.HCI_Command)
+            sent_commands.append(parsed)
+            packet_sent.set()
+
+    host = Host(source, RecordingSink())
+    host.ready = True
+
+    first_command = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    queued_command = hci.HCI_LE_Set_Event_Mask_Command(le_event_mask=bytes(8))
+    next_command = HCI_Reset_Command()
+
+    # Wait until the first command is actually sent on the wire.
+    first_task = asyncio.create_task(host.send_sync_command(first_command))
+    await asyncio.wait_for(packet_sent.wait(), timeout=1.0)
+    packet_sent.clear()
+    assert [cmd.op_code for cmd in sent_commands] == [first_command.op_code]
+
+    # Queue a second command behind it, then cancel it before it is sent.
+    queued_task = asyncio.create_task(host.send_sync_command(queued_command))
+    await asyncio.sleep(0)
+    assert len(sent_commands) == 1
+    queued_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued_task
+
+    # Cancel the already-sent command before its Command Complete arrives.
+    first_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_task
+
+    # A subsequent command must wait until the controller completes the first command.
+    next_task = asyncio.create_task(host.send_sync_command(next_command))
+    await asyncio.wait([next_task], timeout=0.02)
+    assert [cmd.op_code for cmd in sent_commands] == [first_command.op_code]
+    assert not next_task.done()
+
+    # Complete the first command; the cancelled queued command must not be sent,
+    # and the subsequent command should now be sent.
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                1,
+                first_command.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    await asyncio.wait_for(packet_sent.wait(), timeout=1.0)
+    assert [cmd.op_code for cmd in sent_commands] == [
+        first_command.op_code,
+        next_command.op_code,
+    ]
+
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                1,
+                next_command.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    assert (await asyncio.wait_for(next_task, timeout=1.0)).status == (
+        HCI_ErrorCode.SUCCESS
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_command_cancelled_then_reset() -> None:
+    controller = Controller('C')
+    host = Host(controller, AsyncPipeSink(controller))
+    await host.reset()
+
+    # Delay delivery of the in-flight command's Command Complete until after
+    # host.reset() has started.
+    command = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    sent_event = asyncio.Event()
+
+    def hold_response(_command):
+        sent_event.set()
+        return None
+
+    with unittest.mock.patch.object(
+        controller, 'on_hci_set_event_mask_command', side_effect=hold_response
+    ):
+        task = asyncio.create_task(host.send_sync_command(command))
+        await asyncio.wait_for(sent_event.wait(), timeout=1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    reset_task = asyncio.create_task(host.reset())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Controller finishes the cancelled command; Host.reset() must still accept
+    # this Command Complete while flushing instead of dropping it.
+    controller.send_hci_packet(
+        HCI_Command_Complete_Event(
+            1,
+            command.op_code,
+            HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+        )
+    )
+    await asyncio.wait_for(reset_task, timeout=1.0)
+
+    # Also verify recovery when response_timeout is None and the controller never
+    # responds to the cancelled command.
+    sent_event.clear()
+    with unittest.mock.patch.object(host, 'DEFAULT_ABANDONED_COMMAND_TIMEOUT', 0.05):
+        with unittest.mock.patch.object(
+            controller, 'on_hci_set_event_mask_command', side_effect=hold_response
+        ):
+            task2 = asyncio.create_task(host.send_sync_command(command))
+            await asyncio.wait_for(sent_event.wait(), timeout=1.0)
+            task2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task2
+        await asyncio.wait_for(host.reset(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_send_command_cancelled_no_unhandled_exception() -> None:
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        # Case 1: Controller never responds and response_timeout expires.
+        source = Source()
+        host = Host(source, Sink(source, None))
+        host.ready = True
+        task = asyncio.create_task(
+            host.send_sync_command(
+                hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8)),
+                response_timeout=0.02,
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert not unhandled
+
+        # Semaphore is released after the bounded timeout expires.
+        sink = Sink(
+            source,
+            HCI_Command_Complete_Event(
+                1,
+                HCI_Reset_Command.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            ),
+        )
+        host.set_packet_sink(sink)
+        assert (
+            await asyncio.wait_for(host.send_sync_command(HCI_Reset_Command()), 1.0)
+        ).status == HCI_ErrorCode.SUCCESS
+
+        # Case 2: Transport is lost while the abandoned command is in flight.
+        host.set_packet_sink(Sink(source, None))
+        task2 = asyncio.create_task(
+            host.send_sync_command(hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8)))
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task2
+        host.on_transport_lost()
+        await asyncio.sleep(0)
+        gc.collect()
+        assert not unhandled
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_send_command_resumes_before_flush() -> None:
+    source = Source()
+    packet_sent = asyncio.Event()
+
+    class RecordingSink:
+        def on_packet(self, _packet: bytes) -> None:
+            packet_sent.set()
+
+    host = Host(source, RecordingSink())
+    host.ready = True
+
+    command = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    saw_flush = False
+
+    async def caller() -> None:
+        nonlocal saw_flush
+        await host.send_sync_command(command)
+        host.on('flush', lambda: _mark_flush())
+
+    def _mark_flush() -> None:
+        nonlocal saw_flush
+        saw_flush = True
+
+    caller_task = asyncio.create_task(caller())
+    await asyncio.wait_for(packet_sent.wait(), timeout=1.0)
+
+    # Flush queued behind the in-flight command must run after the caller resumes
+    # from send_sync_command and arms its flush listener.
+    flush_task = asyncio.create_task(host.flush())
+    await asyncio.sleep(0)
+
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                1,
+                command.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    await asyncio.wait_for(asyncio.gather(caller_task, flush_task), timeout=1.0)
+    assert saw_flush
+
+
+@pytest.mark.asyncio
+async def test_send_command_zero_credits_then_flow_control_event() -> None:
+    # Command Complete with Num_HCI_Command_Packets=0 followed in the same
+    # loop tick by an opcode-0 Command Complete with Num=1 (Vol 4 Part E 4.4).
+    source = Source()
+    sent_commands: list[hci.HCI_Command] = []
+    packet_sent = asyncio.Event()
+
+    class RecordingSink:
+        def on_packet(self, packet: bytes) -> None:
+            parsed = hci.HCI_Packet.from_bytes(packet)
+            assert isinstance(parsed, hci.HCI_Command)
+            sent_commands.append(parsed)
+            packet_sent.set()
+
+    host = Host(source, RecordingSink())
+    host.ready = True
+
+    cmd_a = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    cmd_b = HCI_Reset_Command()
+
+    task_a = asyncio.create_task(host.send_sync_command(cmd_a))
+    await asyncio.wait_for(packet_sent.wait(), timeout=1.0)
+    packet_sent.clear()
+
+    task_b = asyncio.create_task(host.send_sync_command(cmd_b))
+    await asyncio.sleep(0)
+
+    # Deliver Num=0 Command Complete for A and opcode-0 Num=1 in the same tick.
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                0,
+                cmd_a.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    source.sink.on_packet(
+        bytes(HCI_Command_Complete_Event(1, 0, HCI_GenericReturnParameters(b'')))
+    )
+
+    await asyncio.wait_for(packet_sent.wait(), timeout=1.0)
+    assert [cmd.op_code for cmd in sent_commands] == [cmd_a.op_code, cmd_b.op_code]
+
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                1,
+                cmd_b.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    res_a, res_b = await asyncio.wait_for(asyncio.gather(task_a, task_b), timeout=1.0)
+    assert res_a.status == HCI_ErrorCode.SUCCESS
+    assert res_b.status == HCI_ErrorCode.SUCCESS
+    assert not host.command_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_reset_with_command_queued_behind_flush() -> None:
+    # A command queued behind Host.reset()'s flush() must still receive its
+    # Command Complete even after self.ready is False.
+    controller = Controller('C')
+    host = Host(controller, AsyncPipeSink(controller))
+    await host.reset()
+
+    cmd_a = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    cmd_b = hci.HCI_LE_Set_Event_Mask_Command(le_event_mask=bytes(8))
+    sent_a = asyncio.Event()
+
+    def hold_a(_command):
+        sent_a.set()
+        return None
+
+    with unittest.mock.patch.object(
+        controller, 'on_hci_set_event_mask_command', side_effect=hold_a
+    ):
+        task_a = asyncio.create_task(host.send_sync_command(cmd_a))
+        await asyncio.wait_for(sent_a.wait(), timeout=1.0)
+
+        reset_task = asyncio.create_task(host.reset())
+        await asyncio.sleep(0)
+        task_b = asyncio.create_task(host.send_sync_command(cmd_b))
+        await asyncio.sleep(0)
+
+    controller.send_hci_packet(
+        HCI_Command_Complete_Event(
+            1,
+            cmd_a.op_code,
+            HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+        )
+    )
+    await asyncio.wait_for(asyncio.gather(task_a, task_b, reset_task), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_abandoned_command_keeps_remaining_timeout() -> None:
+    # Cancelling a command shortly before response_timeout must keep the
+    # remaining timeout budget rather than starting a fresh full window.
+    source = Source()
+    host = Host(source, Sink(source, None))
+    host.ready = True
+
+    cmd = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    task = asyncio.create_task(host.send_sync_command(cmd, response_timeout=0.08))
+    await asyncio.sleep(0.06)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Only ~0.02s remains; waiting 0.05s must see the slot released.
+    await asyncio.sleep(0.05)
+    assert not host.command_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_send_command_cancelled_same_tick_as_zero_credit_response() -> None:
+    # Cancelling in the same tick as a Num_HCI_Command_Packets=0 response must
+    # not release a credit that the controller did not grant.
+    source = Source()
+    packet_sent = asyncio.Event()
+
+    class RecordingSink:
+        def on_packet(self, _packet: bytes) -> None:
+            packet_sent.set()
+
+    host = Host(source, RecordingSink())
+    host.ready = True
+
+    cmd = hci.HCI_Set_Event_Mask_Command(event_mask=bytes(8))
+    task = asyncio.create_task(host.send_sync_command(cmd))
+    await asyncio.wait_for(packet_sent.wait(), timeout=1.0)
+
+    source.sink.on_packet(
+        bytes(
+            HCI_Command_Complete_Event(
+                0,
+                cmd.op_code,
+                HCI_StatusReturnParameters(status=HCI_ErrorCode.SUCCESS),
+            )
+        )
+    )
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert host.command_semaphore.locked()
+    # Granting credit via opcode-0 Command Complete unlocks the semaphore.
+    source.sink.on_packet(
+        bytes(HCI_Command_Complete_Event(1, 0, HCI_GenericReturnParameters(b'')))
+    )
+    assert not host.command_semaphore.locked()
 
 
 @pytest.mark.asyncio

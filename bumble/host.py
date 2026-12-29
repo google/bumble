@@ -243,6 +243,8 @@ _RP = TypeVar('_RP', bound=hci.HCI_ReturnParameters)
 
 
 class Host(utils.EventEmitter):
+    DEFAULT_ABANDONED_COMMAND_TIMEOUT = 10.0
+
     connections: dict[int, Connection]
     cis_links: dict[int, IsoLink]
     bis_links: dict[int, IsoLink]
@@ -696,6 +698,21 @@ class Host(utils.EventEmitter):
         if self.hci_sink:
             self.hci_sink.on_packet(bytes(packet))
 
+    def _end_command(
+        self,
+        pending_response: asyncio.Future[
+            hci.HCI_Command_Complete_Event | hci.HCI_Command_Status_Event
+        ],
+        response: hci.HCI_Command_Complete_Event | hci.HCI_Command_Status_Event | None,
+    ) -> None:
+        if self.pending_response is pending_response:
+            self.pending_command = None
+            self.pending_response = None
+        if response is None or (
+            response.num_hci_command_packets and self.command_semaphore.locked()
+        ):
+            self.command_semaphore.release()
+
     async def _send_command(
         self,
         command: hci.HCI_SyncCommand | hci.HCI_AsyncCommand,
@@ -707,30 +724,70 @@ class Host(utils.EventEmitter):
         # Create a future value to hold the eventual response
         assert self.pending_command is None
         assert self.pending_response is None
-        self.pending_response = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        pending_response: asyncio.Future[
+            hci.HCI_Command_Complete_Event | hci.HCI_Command_Status_Event
+        ] = loop.create_future()
+        self.pending_response = pending_response
         self.pending_command = command
 
         response: (
             hci.HCI_Command_Complete_Event | hci.HCI_Command_Status_Event | None
         ) = None
+        handed_off = False
+        started = loop.time()
         try:
             self.send_hci_packet(command)
-            response = await asyncio.wait_for(
-                self.pending_response, timeout=response_timeout
-            )
+            done, _ = await asyncio.wait([pending_response], timeout=response_timeout)
+            if not done:
+                raise TimeoutError()
+            response = pending_response.result()
             return response
+        except asyncio.CancelledError:
+            if pending_response.done():
+                if (
+                    not pending_response.cancelled()
+                    and pending_response.exception() is None
+                ):
+                    response = pending_response.result()
+            else:
+                # Command is already in flight: keep holding the command slot
+                # until the controller responds or the remaining timeout fires.
+                handed_off = True
+                timeout = (
+                    self.DEFAULT_ABANDONED_COMMAND_TIMEOUT
+                    if response_timeout is None
+                    else response_timeout
+                )
+
+                def on_done(_: asyncio.Future[Any]) -> None:
+                    timer.cancel()
+                    failed = (
+                        pending_response.cancelled()
+                        or pending_response.exception() is not None
+                    )
+                    self._end_command(
+                        pending_response,
+                        None if failed else pending_response.result(),
+                    )
+
+                def on_timeout() -> None:
+                    if pending_response.done():
+                        return
+                    pending_response.remove_done_callback(on_done)
+                    self._end_command(pending_response, None)
+
+                timer = loop.call_at(started + timeout, on_timeout)
+                pending_response.add_done_callback(on_done)
+            raise
         except TimeoutError:
             raise
         except Exception:
             logger.exception(color("!!! Exception while sending command:", "red"))
             raise
         finally:
-            self.pending_command = None
-            self.pending_response = None
-            if response is None or (
-                response.num_hci_command_packets and self.command_semaphore.locked()
-            ):
-                self.command_semaphore.release()
+            if not handed_off:
+                self._end_command(pending_response, response)
 
     @overload
     async def send_command(
@@ -1011,9 +1068,9 @@ class Host(utils.EventEmitter):
             logger.exception('!!! error parsing packet from bytes')
             return
 
-        if self.ready or (
-            isinstance(hci_packet, hci.HCI_Command_Complete_Event)
-            and hci_packet.command_opcode == hci.HCI_RESET_COMMAND
+        if self.ready or isinstance(
+            hci_packet,
+            (hci.HCI_Command_Complete_Event, hci.HCI_Command_Status_Event),
         ):
             self.on_hci_packet(hci_packet)
         else:
@@ -1024,7 +1081,10 @@ class Host(utils.EventEmitter):
     def on_transport_lost(self):
         # Called by the source when the transport has been lost.
         if self.pending_response:
-            self.pending_response.set_exception(TransportLostError('transport lost'))
+            pending_response = self.pending_response
+            self.pending_command = None
+            self.pending_response = None
+            pending_response.set_exception(TransportLostError('transport lost'))
 
         self.emit('flush')
 
@@ -1117,7 +1177,10 @@ class Host(utils.EventEmitter):
                 # Keep waiting for the response to the pending command
                 return
 
-            self.pending_response.set_result(event)
+            pending_response = self.pending_response
+            self.pending_command = None
+            self.pending_response = None
+            pending_response.set_result(event)
         else:
             logger.warning('!!! no pending response future to set')
             if event.num_hci_command_packets and self.command_semaphore.locked():
