@@ -43,6 +43,8 @@ from apps import (
 )
 from apps.player import player
 from apps.speaker import speaker
+from bumble import rfcomm
+from bumble.testing import test_utils
 from tools import (
     intel_fw_download,
     intel_util,
@@ -299,3 +301,68 @@ async def test_lea_unicast_ui_server() -> None:
             assert audio_bytes == b"audio-payload-lea"
     finally:
         await ui_server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed_first", (False, True))
+async def test_rfcomm_server_bridge_closed_by_peer(
+    closed_first: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TCP connection ends when the peer closes the RFCOMM channel, even if that
+    happens before the bridge is connected to the TCP server."""
+    received: list[bytes] = []
+    hello_received = asyncio.Event()
+    tcp_client_closed = asyncio.Event()
+
+    async def on_tcp_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writer.write(b"x")
+        received.append(await reader.readexactly(5))
+        hello_received.set()
+        received.append(await reader.read())
+        writer.close()
+        await writer.wait_closed()
+        tcp_client_closed.set()
+
+    open_connection = asyncio.open_connection
+
+    async def open_connection_with_data(
+        host: str, port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        # Return only when the data from the TCP server is already buffered
+        reader, writer = await open_connection(host, port)
+        reader.feed_data(await reader.readexactly(1))
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection_with_data)
+
+    devices = await test_utils.TwoDevices.create_with_connection()
+    accepted: asyncio.Future[rfcomm.DLC] = asyncio.get_running_loop().create_future()
+    channel = rfcomm.Server(devices[0]).listen(acceptor=accepted.set_result)
+    assert devices.connections[1]
+    multiplexer = await rfcomm.Client(devices.connections[1]).start()
+    peer_dlc = await multiplexer.open_dlc(channel)
+    dlc = await accepted
+    written: list[bytes] = []
+    monkeypatch.setattr(dlc, "write", written.append)
+
+    server = await asyncio.start_server(on_tcp_client, "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        bridge = rfcomm_bridge.ServerBridge(channel, "", False, "127.0.0.1", port)
+        peer_dlc.write(b"hello")
+        if closed_first:
+            await peer_dlc.disconnect()
+        bridge.on_rfcomm_channel(dlc)  # Runs in a task
+        if not closed_first:
+            await asyncio.wait_for(hello_received.wait(), timeout=5)
+            await peer_dlc.disconnect()
+
+        await asyncio.wait_for(tcp_client_closed.wait(), timeout=5)
+        assert received == [b"hello", b""]
+        # Nothing is sent on a channel that is already closed
+        assert written == ([] if closed_first else [b"x"])
+    finally:
+        server.close()
+        await asyncio.wait_for(server.wait_closed(), timeout=5)
