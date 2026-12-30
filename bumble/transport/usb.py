@@ -666,6 +666,32 @@ class EventPacketSplitter(PacketSplitter):
         # The length field is 1 byte at offset 1 in the HCI Event packet header
         super().__init__(length_offset=1, length_size=1, emit=emit)
 
+    def feed(self, data: bytes) -> None:
+        """Ignore all-zero tails after complete events in the same USB transfer."""
+        completed_event = False
+        while data:
+            if completed_event and not self.packet and not any(data):
+                logger.debug(
+                    'discarding %d zero padding bytes after USB HCI event', len(data)
+                )
+                return
+
+            # Feed only the missing header or body so the next iteration can
+            # inspect a transfer tail before it becomes another event header.
+            if len(self.packet) < self.header_size:
+                needed = self.header_size - len(self.packet)
+            else:
+                needed = (
+                    self.header_size
+                    + self.packet[self.length_offset]
+                    - len(self.packet)
+                )
+            # An emit error may leave a complete packet buffered; ensure progress.
+            chunk = data[: max(1, needed)]
+            super().feed(chunk)
+            data = data[len(chunk) :]
+            completed_event = completed_event or not self.packet
+
 
 class AclPacketSplitter(PacketSplitter):
     def __init__(self, emit: Callable[[bytes], Any]) -> None:
