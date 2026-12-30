@@ -353,12 +353,8 @@ def test_avctp_message_assembler():
     assembler.on_pdu(
         bytes([1 << 4 | 0b01 << 2 | 1 << 1 | 0, 3, 0x11, 0x22]) + payload[0:1]
     )
-    assembler.on_pdu(
-        bytes([1 << 4 | 0b10 << 2 | 1 << 1 | 0, 0x11, 0x22]) + payload[1:2]
-    )
-    assembler.on_pdu(
-        bytes([1 << 4 | 0b11 << 2 | 1 << 1 | 0, 0x11, 0x22]) + payload[2:3]
-    )
+    assembler.on_pdu(bytes([1 << 4 | 0b10 << 2 | 1 << 1 | 0]) + payload[1:2])
+    assembler.on_pdu(bytes([1 << 4 | 0b11 << 2 | 1 << 1 | 0]) + payload[2:3])
     assert received_message
     assert received_message[0] == (1, False, False, 0x1122, payload)
 

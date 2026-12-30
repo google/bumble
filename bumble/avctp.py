@@ -77,7 +77,8 @@ class MessageAssembler:
             self.reset()
             return
 
-        pid_offset = 1
+        # Only SINGLE and START packets carry a PID
+        payload_offset = 1
         if packet_type in (Protocol.PacketType.SINGLE, Protocol.PacketType.START):
             if self.transaction_label >= 0:
                 # We are already in a transaction
@@ -85,21 +86,19 @@ class MessageAssembler:
                 self.reset()
                 self.packets_received = 1
 
+            pid_offset = 1
             if packet_type == Protocol.PacketType.START:
                 self.number_of_packets = pdu[1]
                 pid_offset = 2
 
-        pid = struct.unpack_from(">H", pdu, pid_offset)[0]
-        self.payload += pdu[pid_offset + 2 :]
+            self.pid = struct.unpack_from(">H", pdu, pid_offset)[0]
+            payload_offset = pid_offset + 2
+
+        self.payload += pdu[payload_offset:]
 
         if packet_type in (Protocol.PacketType.CONTINUE, Protocol.PacketType.END):
             if transaction_label != self.transaction_label:
                 logger.warning("transaction label does not match")
-                self.reset()
-                return
-
-            if pid != self.pid:
-                logger.warning("PID does not match")
                 self.reset()
                 return
 
@@ -122,7 +121,6 @@ class MessageAssembler:
             self.transaction_label = transaction_label
             self.c_r = c_r
             self.ipid = ipid
-            self.pid = pid
 
         if packet_type in (Protocol.PacketType.SINGLE, Protocol.PacketType.END):
             self.on_message_complete()
