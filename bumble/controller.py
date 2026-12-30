@@ -524,6 +524,7 @@ class Controller:
     advertising_data: bytes | None = None
     advertising_timer_handle: asyncio.Handle | None = None
     classic_scan_enable: int = 0
+    classic_page_timeout: int = 0x2000  # 5.12 s, the default in the spec
     classic_allow_role_switch: bool = True
     pending_le_connection: (
         hci.HCI_LE_Create_Connection_Command
@@ -2534,7 +2535,54 @@ class Controller:
             self.on_classic_connection_complete(command.bd_addr, future.result())
 
         future.add_done_callback(on_response)
+
+        # When no controller on the link has the address, nothing answers the page,
+        # so report a page timeout once the page timeout has passed.
+        controllers = getattr(self.link, 'controllers', None)
+        if controllers is not None and not any(
+            controller is not self and controller.public_address == command.bd_addr
+            for controller in controllers
+        ):
+
+            def on_page_timeout() -> None:
+                if not future.done():
+                    self.classic_connections.pop(command.bd_addr, None)
+                    # A late LMP response must not find the finished future.
+                    self.classic_pending_commands[command.bd_addr].pop(
+                        lmp.Opcode.LMP_HOST_CONNECTION_REQ, None
+                    )
+                    future.set_result(hci.HCI_ErrorCode.PAGE_TIMEOUT_ERROR)
+
+            timer = asyncio.get_running_loop().call_later(
+                self.classic_page_timeout * 0.000625, on_page_timeout
+            )
+            future.add_done_callback(lambda _: timer.cancel())
         return None
+
+    def on_hci_create_connection_cancel_command(
+        self, command: hci.HCI_Create_Connection_Cancel_Command
+    ) -> hci.HCI_StatusAndAddressReturnParameters:
+        '''
+        See Bluetooth spec Vol 4, Part E - 7.1.7 Create Connection Cancel Command
+        '''
+        future = self.classic_pending_commands.get(command.bd_addr, {}).get(
+            lmp.Opcode.LMP_HOST_CONNECTION_REQ
+        )
+        if future is None or future.done():
+            return hci.HCI_StatusAndAddressReturnParameters(
+                status=hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR,
+                bd_addr=command.bd_addr,
+            )
+
+        # The Connection Complete event that follows reports the cancellation.
+        self.classic_connections.pop(command.bd_addr, None)
+        self.classic_pending_commands[command.bd_addr].pop(
+            lmp.Opcode.LMP_HOST_CONNECTION_REQ
+        )
+        future.set_result(hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR)
+        return hci.HCI_StatusAndAddressReturnParameters(
+            status=hci.HCI_ErrorCode.SUCCESS, bd_addr=command.bd_addr
+        )
 
     def on_hci_disconnect_command(self, command: hci.HCI_Disconnect_Command) -> None:
         '''
