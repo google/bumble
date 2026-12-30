@@ -320,6 +320,32 @@ async def test_mtu():
 
 # -----------------------------------------------------------------------------
 @pytest.mark.asyncio
+async def test_mtu_default():
+    devices = TwoDevices()
+    await devices.setup_connection()
+
+    def on_channel(channel):
+        # Configure the channel without an MTU option
+        channel.send_configure_request = lambda: channel.send_control_frame(
+            l2cap.L2CAP_Configure_Request(
+                identifier=channel.manager.next_identifier(channel.connection),
+                destination_cid=channel.destination_cid,
+                flags=0x0000,
+                options=b'',
+            )
+        )
+
+    server = devices.devices[1].create_l2cap_server(
+        spec=l2cap.ClassicChannelSpec(), handler=on_channel
+    )
+    client_channel = await devices.connections[0].create_l2cap_channel(
+        spec=l2cap.ClassicChannelSpec(server.psm)
+    )
+    assert client_channel.peer_mtu == 672
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mtu", (50, 255, 256, 1000))
 async def test_enhanced_retransmission_mode(mtu: int):
     devices = TwoDevices()
