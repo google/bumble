@@ -61,6 +61,9 @@ L2CAP_MIN_LE_MTU     = 23
 L2CAP_MIN_BR_EDR_MTU = 48
 L2CAP_MAX_BR_EDR_MTU = 65535
 
+# See Bluetooth spec @ Vol 3, Part A - 5.1 MAXIMUM TRANSMISSION UNIT (MTU)
+L2CAP_DEFAULT_BR_EDR_PEER_MTU = 672  # MTU of a peer that doesn't send the option
+
 L2CAP_DEFAULT_MTU              = 2048  # Default value for the MTU we are willing to accept
 L2CAP_DEFAULT_MPS              = 1010  # Default value for the MPS we are willing to accept
 DEFAULT_TX_WINDOW_SIZE         = 63
@@ -1496,7 +1499,7 @@ class ClassicChannel(utils.EventEmitter):
         self.signaling_cid = signaling_cid
         self.state = self.State.CLOSED
         self.mtu = spec.mtu
-        self.peer_mtu = L2CAP_MIN_BR_EDR_MTU
+        self.peer_mtu = L2CAP_DEFAULT_BR_EDR_PEER_MTU
         self.psm = psm
         self.source_cid = source_cid
         self.destination_cid = 0

@@ -166,7 +166,8 @@ class ServerBridge:
             reader, writer = await asyncio.open_connection(self.tcp_host, self.tcp_port)
         except OSError:
             print(color("!!! Connection failed", "red"))
-            await rfcomm_channel.disconnect()
+            if rfcomm_channel.state == rfcomm.DLC.State.CONNECTED:
+                await rfcomm_channel.disconnect()
             return
 
         # Pipe data from RFCOMM to TCP
@@ -181,6 +182,13 @@ class ServerBridge:
             writer.write(data)
 
         rfcomm_channel.sink = write_rfcomm_data
+
+        # The peer may have closed the channel while we connected to the TCP server
+        if rfcomm_channel.state != rfcomm.DLC.State.CONNECTED:
+            on_rfcomm_channel_closed()
+            await writer.wait_closed()
+            return
+
         rfcomm_channel.on("close", on_rfcomm_channel_closed)
 
         # Pipe data from TCP to RFCOMM

@@ -546,12 +546,7 @@ class DLC(utils.EventEmitter):
                 self.connection_result = None
             self.multiplexer.on_dlc_open_complete(self)
         elif self.state == DLC.State.DISCONNECTING:
-            self.change_state(DLC.State.DISCONNECTED)
-            if self.disconnection_result:
-                self.disconnection_result.set_result(None)
-                self.disconnection_result = None
-            self.multiplexer.on_dlc_disconnection(self)
-            self.emit(self.EVENT_CLOSE)
+            self.on_disconnected()
         else:
             logger.warning(
                 color(
@@ -565,11 +560,23 @@ class DLC(utils.EventEmitter):
 
     def on_dm_frame(self, frame: RFCOMM_Frame) -> None:
         # TODO: handle all states
-        pass
+        if self.state == DLC.State.DISCONNECTING:
+            self.on_disconnected()
 
     def on_disc_frame(self, _frame: RFCOMM_Frame) -> None:
         # TODO: handle all states
         self.send_frame(RFCOMM_Frame.ua(c_r=1 - self.c_r, dlci=self.dlci))
+
+        if self.state == DLC.State.CONNECTED:
+            self.on_disconnected()
+
+    def on_disconnected(self) -> None:
+        self.change_state(DLC.State.DISCONNECTED)
+        if self.disconnection_result:
+            self.disconnection_result.set_result(None)
+            self.disconnection_result = None
+        self.multiplexer.on_dlc_disconnection(self)
+        self.emit(self.EVENT_CLOSE)
 
     def on_uih_frame(self, frame: RFCOMM_Frame) -> None:
         data = frame.information
@@ -848,8 +855,13 @@ class Multiplexer(utils.EventEmitter):
                 self.disconnection_result.set_result(None)
                 self.disconnection_result = None
 
-    def on_dm_frame(self, _frame: RFCOMM_Frame) -> None:
-        if self.state == Multiplexer.State.OPENING:
+    def on_dm_frame(self, frame: RFCOMM_Frame) -> None:
+        dlc = self.dlcs.get(frame.dlci)
+        if dlc and dlc.state == DLC.State.DISCONNECTING:
+            # A peer that is already disconnecting or disconnected answers a DISC with
+            # DM instead of UA
+            dlc.on_dm_frame(frame)
+        elif self.state == Multiplexer.State.OPENING:
             self.change_state(Multiplexer.State.CONNECTED)
             if self.open_result:
                 self.open_result.set_exception(

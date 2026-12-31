@@ -15,6 +15,8 @@
 # -----------------------------------------------------------------------------
 # Imports
 # -----------------------------------------------------------------------------
+import asyncio
+
 import pytest
 import pytest_asyncio
 
@@ -517,3 +519,25 @@ async def test_audio_input_description_write_and_read(aics_client: AICSServicePr
 
     description = await aics_client.audio_input_description.read_value()
     assert description == new_description
+
+
+@pytest.mark.asyncio
+async def test_audio_input_description_write_notifies_subscribers():
+    service = AICSService()
+    devices = TwoDevices()
+    devices[0].add_service(VolumeControlService(included_services=[service]))
+    await devices.setup_connection()
+    devices.connections[0].encryption = 1
+
+    peer = device.Peer(devices.connections[1])
+    vcp_client = await peer.discover_service_and_create_proxy(VolumeControlServiceProxy)
+    included_services = await peer.discover_included_services(vcp_client.service_proxy)
+    await peer.discover_characteristics(service=included_services[0])
+    client = AICSServiceProxy(included_services[0])
+
+    descriptions = asyncio.Queue[str]()
+    await client.audio_input_description.subscribe(descriptions.put_nowait)
+
+    async with asyncio.timeout(2):
+        await client.audio_input_description.write_value("Line Input")
+        assert await descriptions.get() == "Line Input"

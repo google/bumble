@@ -426,7 +426,7 @@ class AICSService(TemplateService):
             )
         )
         self.audio_input_description.attribute = (
-            self.audio_input_control_point_characteristic
+            self.audio_input_description_characteristic
         )
 
         super().__init__(
