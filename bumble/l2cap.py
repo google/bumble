@@ -133,6 +133,10 @@ L2CAP_LE_CREDIT_BASED_CONNECTION_DEFAULT_MTU             = 2048
 L2CAP_LE_CREDIT_BASED_CONNECTION_DEFAULT_MPS             = 2048
 L2CAP_LE_CREDIT_BASED_CONNECTION_DEFAULT_INITIAL_CREDITS = 256
 
+# Enhanced Credit Based Flow Control mode (see Vol 3, Part A - 4.25)
+L2CAP_ENHANCED_CREDIT_BASED_CONNECTION_MIN_MTU = 64
+L2CAP_ENHANCED_CREDIT_BASED_CONNECTION_MIN_MPS = 64
+
 # fmt: on
 # pylint: enable=line-too-long
 
@@ -3182,6 +3186,48 @@ class ChannelManager:
             )
             return
 
+        # The Source CID shall be from the LE-U dynamic range. The MTU and MPS shall
+        # be at least 23 octets, and the MPS at most 65533 octets (see Bluetooth spec
+        # @ Vol 3, Part A - 4.22).
+        result: L2CAP_LE_Credit_Based_Connection_Response.Result | None = None
+        if not (
+            L2CAP_LE_U_DYNAMIC_CID_RANGE_START
+            <= request.source_cid
+            <= L2CAP_LE_U_DYNAMIC_CID_RANGE_END
+        ):
+            result = (
+                L2CAP_LE_Credit_Based_Connection_Response.Result.CONNECTION_REFUSED_INVALID_SOURCE_CID
+            )
+        elif request.mtu < L2CAP_LE_CREDIT_BASED_CONNECTION_MIN_MTU or not (
+            L2CAP_LE_CREDIT_BASED_CONNECTION_MIN_MPS
+            <= request.mps
+            <= L2CAP_LE_CREDIT_BASED_CONNECTION_MAX_MPS
+        ):
+            result = (
+                L2CAP_LE_Credit_Based_Connection_Response.Result.CONNECTION_REFUSED_UNACCEPTABLE_PARAMETERS
+            )
+        if result is not None:
+            logger.warning(
+                'invalid LE credit based connection request: '
+                'source_cid=0x%04X, mtu=%d, mps=%d',
+                request.source_cid,
+                request.mtu,
+                request.mps,
+            )
+            self.send_control_frame(
+                connection,
+                cid,
+                L2CAP_LE_Credit_Based_Connection_Response(
+                    identifier=request.identifier,
+                    destination_cid=0,
+                    mtu=server.mtu,
+                    mps=server.mps,
+                    initial_credits=0,
+                    result=result,
+                ),
+            )
+            return
+
         # Check that the CID isn't already used
         le_connection_channels = self.le_coc_channels.setdefault(connection.handle, {})
         if request.source_cid in le_connection_channels:
@@ -3306,6 +3352,38 @@ class ChannelManager:
                     mps=L2CAP_LE_CREDIT_BASED_CONNECTION_DEFAULT_MPS,
                     initial_credits=0,
                     result=L2CAP_Credit_Based_Connection_Response.Result.ALL_CONNECTIONS_REFUSED_SPSM_NOT_SUPPORTED,
+                ),
+            )
+            return
+
+        # The MTU and MPS shall be at least 64 octets, and the initial credits at
+        # least 1 (see Bluetooth spec @ Vol 3, Part A - 4.25)
+        if (
+            request.mtu < L2CAP_ENHANCED_CREDIT_BASED_CONNECTION_MIN_MTU
+            or not (
+                L2CAP_ENHANCED_CREDIT_BASED_CONNECTION_MIN_MPS
+                <= request.mps
+                <= L2CAP_LE_CREDIT_BASED_CONNECTION_MAX_MPS
+            )
+            or request.initial_credits == 0
+        ):
+            logger.warning(
+                'invalid enhanced credit based connection request: '
+                'mtu=%d, mps=%d, initial_credits=%d',
+                request.mtu,
+                request.mps,
+                request.initial_credits,
+            )
+            self.send_control_frame(
+                connection,
+                cid,
+                L2CAP_Credit_Based_Connection_Response(
+                    identifier=request.identifier,
+                    destination_cid=[],
+                    mtu=server.mtu,
+                    mps=server.mps,
+                    initial_credits=0,
+                    result=L2CAP_Credit_Based_Connection_Response.Result.ALL_CONNECTIONS_REFUSED_INVALID_PARAMETERS,
                 ),
             )
             return
