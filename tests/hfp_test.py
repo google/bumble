@@ -182,9 +182,12 @@ async def test_slc_with_minimal_features():
     assert hf.supported_ag_features == ag.supported_ag_features
     assert hf.supported_hf_features == ag.supported_hf_features
     assert hf.supported_ag_call_hold_operations == ag.supported_ag_call_hold_operations
-    for a, b in zip(hf.ag_indicators, ag.ag_indicators):
+    assert len(hf.ag_indicators) == len(ag.ag_indicators)
+    for index, (a, b) in enumerate(zip(hf.ag_indicators, ag.ag_indicators)):
         assert a.indicator == b.indicator
+        assert a.supported_values == b.supported_values
         assert a.current_status == b.current_status
+        assert a.index == index
 
 
 # -----------------------------------------------------------------------------
@@ -195,9 +198,12 @@ async def test_slc(hfp_connections: tuple[hfp.HfProtocol, hfp.AgProtocol]):
     assert hf.supported_ag_features == ag.supported_ag_features
     assert hf.supported_hf_features == ag.supported_hf_features
     assert hf.supported_ag_call_hold_operations == ag.supported_ag_call_hold_operations
-    for a, b in zip(hf.ag_indicators, ag.ag_indicators):
+    assert len(hf.ag_indicators) == len(ag.ag_indicators)
+    for index, (a, b) in enumerate(zip(hf.ag_indicators, ag.ag_indicators)):
         assert a.indicator == b.indicator
+        assert a.supported_values == b.supported_values
         assert a.current_status == b.current_status
+        assert a.index == index
 
 
 # -----------------------------------------------------------------------------
