@@ -2279,13 +2279,21 @@ class LeCreditBasedChannel(utils.EventEmitter):
             logger.warning('received PDU while not connected, dropping')
             return
 
-        # Manage the peer credits (defer replenishment while no sink is attached)
+        # The peer shall not send a K-frame larger than our MPS, or send one without
+        # credits (see Bluetooth spec @ Vol 3, Part A - 3.4.3, 10.1 and 10.2)
+        if len(pdu) > self.mps:
+            self._disconnect_on_protocol_error(
+                f'K-frame payload size {len(pdu)} exceeds the MPS {self.mps}'
+            )
+            return
         if self.peer_credits == 0:
-            logger.warning('received LE frame when peer out of credits')
-        else:
-            self.peer_credits -= 1
-            if self._sink is not None:
-                self._maybe_replenish_peer_credits()
+            self._disconnect_on_protocol_error('received K-frame without credits')
+            return
+
+        # Manage the peer credits (defer replenishment while no sink is attached)
+        self.peer_credits -= 1
+        if self._sink is not None:
+            self._maybe_replenish_peer_credits()
 
         # Check if this starts a new SDU
         if self.in_sdu is None:
@@ -2302,20 +2310,9 @@ class LeCreditBasedChannel(utils.EventEmitter):
         self.in_sdu_length = struct.unpack_from('<H', self.in_sdu, 0)[0]
         if self.in_sdu_length > self.mtu or len(self.in_sdu) > 2 + self.in_sdu_length:
             # Overflow
-            logger.warning(
+            self._disconnect_on_protocol_error(
                 f'SDU overflow: sdu_length={self.in_sdu_length}, mtu={self.mtu}, '
                 f'received {len(self.in_sdu) - 2}'
-            )
-            self.in_sdu = None
-            self.in_sdu_length = 0
-            self._change_state(self.State.DISCONNECTING)
-            self.flush_output()
-            self.send_control_frame(
-                L2CAP_Disconnection_Request(
-                    identifier=self.manager.next_identifier(self.connection),
-                    destination_cid=self.destination_cid,
-                    source_cid=self.source_cid,
-                )
             )
             return
         if len(self.in_sdu) < 2 + self.in_sdu_length:
@@ -2395,11 +2392,34 @@ class LeCreditBasedChannel(utils.EventEmitter):
             self._change_state(self.State.CONNECTION_ERROR)
 
     def on_credits(self, credits: int) -> None:  # pylint: disable=redefined-builtin
+        # The credit count shall not exceed 65535
+        # (see Bluetooth spec @ Vol 3, Part A - 10.1 and 10.2)
+        if self.credits + credits > L2CAP_LE_CREDIT_BASED_CONNECTION_MAX_CREDITS:
+            if self.state == self.State.CONNECTED:
+                self._disconnect_on_protocol_error(
+                    f'credit count overflow: {self.credits} + {credits}'
+                )
+            return
+
         self.credits += credits
         logger.debug(f'received {credits} credits, total = {self.credits}')
 
         # Try to send more data if we have any queued up
         self.process_output()
+
+    def _disconnect_on_protocol_error(self, reason: str) -> None:
+        logger.warning(f'{reason}, disconnecting')
+        self.in_sdu = None
+        self.in_sdu_length = 0
+        self._change_state(self.State.DISCONNECTING)
+        self.flush_output()
+        self.send_control_frame(
+            L2CAP_Disconnection_Request(
+                identifier=self.manager.next_identifier(self.connection),
+                destination_cid=self.destination_cid,
+                source_cid=self.source_cid,
+            )
+        )
 
     def on_disconnection_request(self, request: L2CAP_Disconnection_Request) -> None:
         self.send_control_frame(

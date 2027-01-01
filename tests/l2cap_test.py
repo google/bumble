@@ -1440,6 +1440,90 @@ async def test_le_coc_client_buffers_immediate_server_sdu():
 
 
 # -----------------------------------------------------------------------------
+async def create_le_coc_channels(
+    spec: l2cap.LeCreditBasedChannelSpec,
+) -> tuple[TwoDevices, l2cap.LeCreditBasedChannel, l2cap.LeCreditBasedChannel]:
+    devices = await TwoDevices.create_with_connection()
+    server_channels = asyncio.Queue[l2cap.LeCreditBasedChannel]()
+    server = devices[1].create_l2cap_server(
+        spec=spec, handler=server_channels.put_nowait
+    )
+    assert (connection := devices.connections[0])
+    client = await connection.create_l2cap_channel(
+        spec=l2cap.LeCreditBasedChannelSpec(server.psm)
+    )
+    return devices, client, await server_channels.get()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_k_frame_larger_than_mps():
+    _, client, server_channel = await create_le_coc_channels(
+        l2cap.LeCreditBasedChannelSpec(mtu=100, mps=50)
+    )
+    server_channel.sink = mock.Mock()
+    closed = asyncio.Event()
+    server_channel.once(server_channel.EVENT_CLOSE, closed.set)
+
+    # A whole SDU that fits in the MTU, but in a K-frame of MPS + 1 bytes
+    client.send_pdu((49).to_bytes(2, 'little') + bytes(49))
+    await asyncio.wait_for(closed.wait(), timeout=1.0)
+
+    server_channel.sink.assert_not_called()
+    assert client.state == l2cap.LeCreditBasedChannel.State.DISCONNECTED
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_k_frame_without_credits():
+    _, client, server_channel = await create_le_coc_channels(
+        l2cap.LeCreditBasedChannelSpec(max_credits=1, mtu=100, mps=50)
+    )
+    closed = asyncio.Event()
+    server_channel.once(server_channel.EVENT_CLOSE, closed.set)
+
+    # Without a sink, the server doesn't return credits: the first K-frame uses
+    # the only credit that the client has, so it may not send the second one.
+    client.send_pdu(bytes(2))
+    client.send_pdu(bytes(2))
+    await asyncio.wait_for(closed.wait(), timeout=1.0)
+
+    assert client.state == l2cap.LeCreditBasedChannel.State.DISCONNECTED
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize('overflow', (False, True))
+async def test_credit_count_overflow(overflow: bool):
+    devices, client, server_channel = await create_le_coc_channels(
+        l2cap.LeCreditBasedChannelSpec(max_credits=8)
+    )
+    assert client.credits == 8
+    closed = asyncio.Event()
+    client.once(client.EVENT_CLOSE, closed.set)
+
+    # Send enough credits for the client's credit count to reach 65535, or more
+    assert (server_connection := devices.connections[1])
+    server_channel.send_control_frame(
+        l2cap.L2CAP_LE_Flow_Control_Credit(
+            identifier=devices[1].l2cap_channel_manager.next_identifier(
+                server_connection
+            ),
+            cid=server_channel.source_cid,
+            credits=65535 - 8 + (1 if overflow else 0),
+        )
+    )
+
+    if overflow:
+        await asyncio.wait_for(closed.wait(), timeout=1.0)
+        assert server_channel.state == l2cap.LeCreditBasedChannel.State.DISCONNECTED
+    else:
+        await async_barrier()
+        assert client.credits == 65535
+        assert client.state == l2cap.LeCreditBasedChannel.State.CONNECTED
+
+
+# -----------------------------------------------------------------------------
 async def run():
     test_helpers()
     await test_basic_connection()
