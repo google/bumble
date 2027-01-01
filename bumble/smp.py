@@ -70,6 +70,9 @@ logger = logging.getLogger(__name__)
 SMP_CID = 0x06
 SMP_BR_CID = 0x07
 
+SMP_MIN_ENCRYPTION_KEY_SIZE = 7
+SMP_MAX_ENCRYPTION_KEY_SIZE = 16
+
 class CommandCode(hci.SpecableEnum):
     PAIRING_REQUEST               = 0x01
     PAIRING_RESPONSE              = 0x02
@@ -690,6 +693,8 @@ class Session:
         self.maximum_encryption_key_size = (
             pairing_config.delegate.maximum_encryption_key_size
         )
+        # Agreed upon when the Pairing Request/Response is received
+        self.encryption_key_size = self.maximum_encryption_key_size
 
         # Key Distribution (default values before negotiation)
         self.initiator_key_distribution = KeyDistribution(
@@ -945,6 +950,44 @@ class Session:
     def send_pairing_failed(self, error: ErrorCode) -> None:
         self.send_command(SMP_Pairing_Failed_Command(reason=error))
         self.on_pairing_failure(error)
+
+    def negotiate_encryption_key_size(
+        self, peer_maximum_encryption_key_size: int
+    ) -> bool:
+        '''
+        Agree on the encryption key size, which is the smaller of the two maximum
+        encryption key sizes (see Bluetooth spec @ Vol 3, Part H - 2.3.4 Encryption
+        Key Size). The maximum encryption key size of a Pairing Request or Response
+        shall be in the range 7 to 16 octets (Vol 3, Part H - 3.5.1 and 3.5.2), so
+        the pairing fails with Invalid Parameters when the peer's is not.
+        '''
+        if not (
+            SMP_MIN_ENCRYPTION_KEY_SIZE
+            <= peer_maximum_encryption_key_size
+            <= SMP_MAX_ENCRYPTION_KEY_SIZE
+        ):
+            logger.warning(
+                'invalid peer maximum encryption key size: '
+                f'{peer_maximum_encryption_key_size}'
+            )
+            self.send_pairing_failed(ErrorCode.INVALID_PARAMETERS)
+            return False
+
+        self.encryption_key_size = min(
+            self.maximum_encryption_key_size, peer_maximum_encryption_key_size
+        )
+        return True
+
+    def shorten_key(self, key: bytes) -> bytes:
+        '''
+        Mask the most significant octets of a generated key so that it has the
+        agreed encryption key size, before it is distributed, used or stored (see
+        Bluetooth spec @ Vol 3, Part H - 2.3.4 Encryption Key Size). Keys are
+        little-endian, so the most significant octets are the last ones.
+        '''
+        return key[: self.encryption_key_size] + bytes(
+            len(key) - self.encryption_key_size
+        )
 
     def send_pairing_request_command(self) -> None:
         self.manager.on_session_start(self)
@@ -1447,6 +1490,10 @@ class Session:
         # Save the request
         self.preq = bytes(command)
 
+        # Agree on the encryption key size
+        if not self.negotiate_encryption_key_size(command.maximum_encryption_key_size):
+            return
+
         # Bonding and SC require both sides to request/support it
         self.bonding = self.bonding and (command.auth_req & AuthReq.BONDING != 0)
         self.sc = self.sc and (command.auth_req & AuthReq.SC != 0)
@@ -1520,6 +1567,10 @@ class Session:
         # Save the response
         self.pres = bytes(command)
         self.peer_io_capability = command.io_capability
+
+        # Agree on the encryption key size
+        if not self.negotiate_encryption_key_size(command.maximum_encryption_key_size):
+            return
 
         # Bonding and SC require both sides to request/support it
         self.bonding = self.bonding and (command.auth_req & AuthReq.BONDING != 0)
@@ -1643,11 +1694,11 @@ class Session:
         else:
             srand = self.r
             mrand = command.random_value
-        self.stk = crypto.s1(self.tk, srand, mrand)
+        self.stk = self.shorten_key(crypto.s1(self.tk, srand, mrand))
         logger.debug(f'STK = {self.stk.hex()}')
 
         # Generate LTK
-        self.ltk = crypto.r()
+        self.ltk = self.shorten_key(crypto.r())
 
         if self.is_initiator:
             self.start_encryption(self.stk)
@@ -1733,7 +1784,8 @@ class Session:
         # Compute the MacKey and LTK
         a = self.ia + bytes([self.iat])
         b = self.ra + bytes([self.rat])
-        (mac_key, self.ltk) = crypto.f5(self.dh_key, self.na, self.nb, a, b)
+        (mac_key, ltk) = crypto.f5(self.dh_key, self.na, self.nb, a, b)
+        self.ltk = self.shorten_key(ltk)
 
         # Compute the DH Key checks
         if self.pairing_method in (

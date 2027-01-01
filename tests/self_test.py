@@ -255,6 +255,8 @@ async def _test_self_smp_with_configs(pairing_config1, pairing_config2):
     assert await two_devices.paired[0] is not None
     assert await two_devices.paired[1] is not None
 
+    return two_devices
+
 
 # -----------------------------------------------------------------------------
 IO_CAP = [
@@ -456,6 +458,75 @@ async def test_self_smp_wrong_pin():
         assert error.error_code == ErrorCode.CONFIRM_VALUE_FAILED
 
     assert not paired
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'sc, initiator_key_size, responder_key_size',
+    [
+        (False, 7, 16),
+        (False, 16, 10),
+        (True, 7, 16),
+        (True, 16, 10),
+        (True, 16, 16),
+    ],
+)
+async def test_self_smp_encryption_key_size(sc, initiator_key_size, responder_key_size):
+    two_devices = await _test_self_smp_with_configs(
+        PairingConfig(
+            sc=sc,
+            delegate=PairingDelegate(maximum_encryption_key_size=initiator_key_size),
+        ),
+        PairingConfig(
+            sc=sc,
+            delegate=PairingDelegate(maximum_encryption_key_size=responder_key_size),
+        ),
+    )
+    initiator_keys = await two_devices.paired[0]
+    responder_keys = await two_devices.paired[1]
+
+    # Both sides must use keys shortened to the smaller maximum key size
+    key_size = min(initiator_key_size, responder_key_size)
+    if sc:
+        assert initiator_keys.ltk.value == responder_keys.ltk.value
+        ltks = [initiator_keys.ltk.value]
+    else:
+        assert initiator_keys.ltk_central.value == responder_keys.ltk_central.value
+        assert (
+            initiator_keys.ltk_peripheral.value == responder_keys.ltk_peripheral.value
+        )
+        ltks = [initiator_keys.ltk_central.value, initiator_keys.ltk_peripheral.value]
+    for ltk in ltks:
+        assert len(ltk) == 16
+        assert ltk[key_size:] == bytes(16 - key_size)
+        assert any(ltk[:key_size])
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'initiator_key_size, responder_key_size',
+    [
+        (6, 16),
+        (17, 16),
+        (16, 6),
+        (16, 17),
+    ],
+)
+async def test_self_smp_invalid_maximum_encryption_key_size(
+    initiator_key_size, responder_key_size
+):
+    with pytest.raises(ProtocolError) as error:
+        await _test_self_smp_with_configs(
+            PairingConfig(
+                delegate=PairingDelegate(maximum_encryption_key_size=initiator_key_size)
+            ),
+            PairingConfig(
+                delegate=PairingDelegate(maximum_encryption_key_size=responder_key_size)
+            ),
+        )
+    assert error.value.error_code == ErrorCode.INVALID_PARAMETERS
 
 
 # -----------------------------------------------------------------------------
