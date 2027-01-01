@@ -120,6 +120,14 @@ class CommandCode(hci.SpecableEnum):
 L2CAP_CONNECTION_PARAMETERS_ACCEPTED_RESULT = 0x0000
 L2CAP_CONNECTION_PARAMETERS_REJECTED_RESULT = 0x0001
 
+# Valid ranges of the Connection Parameter Update Request fields
+# (see Vol 6, Part B - 4.5.1 and 4.5.2, and Vol 4, Part E - 7.8.18)
+L2CAP_LE_CONNECTION_INTERVAL_MIN = 0x0006  # 7.5 ms, in units of 1.25 ms
+L2CAP_LE_CONNECTION_INTERVAL_MAX = 0x0C80  # 4 s, in units of 1.25 ms
+L2CAP_LE_PERIPHERAL_LATENCY_MAX  = 0x01F3  # 499 connection events
+L2CAP_LE_SUPERVISION_TIMEOUT_MIN = 0x000A  # 100 ms, in units of 10 ms
+L2CAP_LE_SUPERVISION_TIMEOUT_MAX = 0x0C80  # 32 s, in units of 10 ms
+
 L2CAP_COMMAND_NOT_UNDERSTOOD_REASON = 0x0000
 L2CAP_SIGNALING_MTU_EXCEEDED_REASON = 0x0001
 L2CAP_INVALID_CID_IN_REQUEST_REASON = 0x0002
@@ -3081,29 +3089,23 @@ class ChannelManager:
         cid: int,
         request: L2CAP_Connection_Parameter_Update_Request,
     ):
-        if connection.role == hci.Role.CENTRAL:
+        if connection.role != hci.Role.CENTRAL:
+            # Only a Peripheral sends this request: a Peripheral's Host that
+            # receives one shall respond with a Command Reject with reason
+            # "Command not understood" (see Bluetooth spec @ Vol 3, Part A - 4.20).
             self.send_control_frame(
                 connection,
                 cid,
-                L2CAP_Connection_Parameter_Update_Response(
+                L2CAP_Command_Reject(
                     identifier=request.identifier,
-                    result=L2CAP_CONNECTION_PARAMETERS_ACCEPTED_RESULT,
+                    reason=L2CAP_COMMAND_NOT_UNDERSTOOD_REASON,
+                    data=b'',
                 ),
             )
-            utils.AsyncRunner.spawn(
-                self.host.send_async_command(
-                    hci.HCI_LE_Connection_Update_Command(
-                        connection_handle=connection.handle,
-                        connection_interval_min=request.interval_min,
-                        connection_interval_max=request.interval_max,
-                        max_latency=request.latency,
-                        supervision_timeout=request.timeout,
-                        min_ce_length=0,
-                        max_ce_length=0,
-                    )
-                )
-            )
-        else:
+            return
+
+        if not self._are_connection_parameters_valid(request):
+            logger.warning(f'rejecting invalid connection parameters: {request}')
             self.send_control_frame(
                 connection,
                 cid,
@@ -3112,6 +3114,52 @@ class ChannelManager:
                     result=L2CAP_CONNECTION_PARAMETERS_REJECTED_RESULT,
                 ),
             )
+            return
+
+        self.send_control_frame(
+            connection,
+            cid,
+            L2CAP_Connection_Parameter_Update_Response(
+                identifier=request.identifier,
+                result=L2CAP_CONNECTION_PARAMETERS_ACCEPTED_RESULT,
+            ),
+        )
+        utils.AsyncRunner.spawn(
+            self.host.send_async_command(
+                hci.HCI_LE_Connection_Update_Command(
+                    connection_handle=connection.handle,
+                    connection_interval_min=request.interval_min,
+                    connection_interval_max=request.interval_max,
+                    max_latency=request.latency,
+                    supervision_timeout=request.timeout,
+                    min_ce_length=0,
+                    max_ce_length=0,
+                )
+            )
+        )
+
+    @staticmethod
+    def _are_connection_parameters_valid(
+        request: L2CAP_Connection_Parameter_Update_Request,
+    ) -> bool:
+        '''
+        The fields of the request have the meanings and requirements of the fields of
+        the LL_CONNECTION_PARAM_REQ PDU (see Bluetooth spec @ Vol 3, Part A - 4.20, and
+        Vol 6, Part B - 4.5.1 and 4.5.2).
+        '''
+        return (
+            L2CAP_LE_CONNECTION_INTERVAL_MIN
+            <= request.interval_min
+            <= request.interval_max
+            <= L2CAP_LE_CONNECTION_INTERVAL_MAX
+            and request.latency <= L2CAP_LE_PERIPHERAL_LATENCY_MAX
+            and L2CAP_LE_SUPERVISION_TIMEOUT_MIN
+            <= request.timeout
+            <= L2CAP_LE_SUPERVISION_TIMEOUT_MAX
+            # The supervision timeout (in units of 10 ms) shall be larger than
+            # (1 + latency) * interval_max (in units of 1.25 ms) * 2
+            and request.timeout * 4 > (1 + request.latency) * request.interval_max
+        )
 
     async def update_connection_parameters(
         self,
