@@ -199,8 +199,9 @@ class ThreadedAudioOutput(AudioOutput):
         """This method does the actual closing and can block."""
 
     async def aclose(self) -> None:
-        await asyncio.get_running_loop().run_in_executor(self._thread_pool, self._close)
+        # Stop the write loop first, so that no write is started after _close()
         self._write_task.cancel()
+        await asyncio.get_running_loop().run_in_executor(self._thread_pool, self._close)
         self._thread_pool.shutdown()
 
 
@@ -255,9 +256,8 @@ class FileAudioOutput(StreamAudioOutput):
         self._file = open(filename, "wb")
         super().__init__(self._file)
 
-    async def shutdown(self):
+    def _close(self) -> None:
         self._file.close()
-        return await super().shutdown()
 
 
 class SubprocessAudioOutput(AudioOutput):
