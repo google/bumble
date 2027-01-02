@@ -25,7 +25,7 @@ from unittest import mock
 
 import pytest
 
-from bumble import core, l2cap
+from bumble import core, hci, l2cap
 from bumble.testing.test_utils import TwoDevices, async_barrier
 
 # -----------------------------------------------------------------------------
@@ -228,6 +228,86 @@ async def test_l2cap_information_request(monkeypatch, info_type):
     await async_barrier()
     response = info_rsp[0]
     assert response.result == l2cap.L2CAP_Information_Response.Result.SUCCESS
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'interval_min, interval_max, latency, timeout, accepted',
+    (
+        (6, 3200, 0, 3200, True),
+        (24, 40, 0, 100, True),
+        (24, 40, 4, 51, True),  # 510 ms > (1 + 4) * 50 ms * 2
+        (5, 40, 0, 100, False),  # Interval_Min below 7.5 ms
+        (24, 3201, 0, 3200, False),  # Interval_Max above 4 s
+        (40, 24, 0, 100, False),  # Interval_Max below Interval_Min
+        (24, 40, 500, 3200, False),  # Latency above 499
+        (24, 40, 0, 9, False),  # Timeout below 100 ms
+        (24, 40, 0, 3201, False),  # Timeout above 32 s
+        (24, 40, 4, 50, False),  # 500 ms is not larger than (1 + 4) * 50 ms * 2
+    ),
+)
+async def test_connection_parameter_update_request(
+    monkeypatch,
+    interval_min: int,
+    interval_max: int,
+    latency: int,
+    timeout: int,
+    accepted: bool,
+):
+    devices = await TwoDevices.create_with_connection()
+    assert devices.connections[0].role == hci.Role.CENTRAL
+    send_async_command = mock.AsyncMock()
+    monkeypatch.setattr(devices[0].host, 'send_async_command', send_async_command)
+
+    result = await devices[1].l2cap_channel_manager.update_connection_parameters(
+        devices.connections[1], interval_min, interval_max, latency, timeout
+    )
+
+    if accepted:
+        assert result == l2cap.L2CAP_CONNECTION_PARAMETERS_ACCEPTED_RESULT
+        send_async_command.assert_called_once()
+        command = send_async_command.call_args.args[0]
+        assert isinstance(command, hci.HCI_LE_Connection_Update_Command)
+        assert command.connection_interval_min == interval_min
+        assert command.connection_interval_max == interval_max
+        assert command.max_latency == latency
+        assert command.supervision_timeout == timeout
+    else:
+        assert result == l2cap.L2CAP_CONNECTION_PARAMETERS_REJECTED_RESULT
+        send_async_command.assert_not_called()
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_connection_parameter_update_request_to_peripheral(monkeypatch):
+    devices = await TwoDevices.create_with_connection()
+    central_manager = devices[0].l2cap_channel_manager
+    rejects = list[l2cap.L2CAP_Command_Reject]()
+    monkeypatch.setattr(
+        central_manager,
+        'on_l2cap_command_reject',
+        lambda connection, cid, frame: rejects.append(frame),
+    )
+
+    # Only a Peripheral sends this request, so the Peripheral must reject it
+    identifier = central_manager.next_identifier(devices.connections[0])
+    central_manager.send_control_frame(
+        devices.connections[0],
+        l2cap.L2CAP_LE_SIGNALING_CID,
+        l2cap.L2CAP_Connection_Parameter_Update_Request(
+            identifier=identifier,
+            interval_min=24,
+            interval_max=40,
+            latency=0,
+            timeout=100,
+        ),
+    )
+    await async_barrier()
+
+    assert len(rejects) == 1
+    assert rejects[0].identifier == identifier
+    assert rejects[0].reason == l2cap.L2CAP_Command_Reject.Reason.COMMAND_NOT_UNDERSTOOD
 
 
 # -----------------------------------------------------------------------------
