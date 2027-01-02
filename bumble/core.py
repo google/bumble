@@ -1775,6 +1775,14 @@ class AdvertisingData:
 
     @classmethod
     def ad_data_to_string(cls, ad_type: int, ad_data: bytes) -> str:
+        try:
+            return cls._format_ad_data(ad_type, ad_data)
+        except (ValueError, IndexError, struct.error):
+            # The data comes from a remote device and may be malformed
+            return f'[{AdvertisingData.Type(ad_type).name}]: {ad_data.hex()}'
+
+    @classmethod
+    def _format_ad_data(cls, ad_type: int, ad_data: bytes) -> str:
         match ad_type:
             case AdvertisingData.FLAGS:
                 ad_type_str = 'Flags'
