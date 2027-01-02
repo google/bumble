@@ -86,6 +86,22 @@ def test_malformed_ad_data_to_string(ad_type: int, ad_data: bytes, name: str) ->
     assert str(ad) == f'[{name}]: {ad_data.hex()}'
 
 
+@pytest.mark.parametrize(
+    'ad_type, ad_data',
+    [
+        (AdvertisingData.TX_POWER_LEVEL, b''),
+        (AdvertisingData.SHORTENED_LOCAL_NAME, b'\xff'),
+        (AdvertisingData.SERVICE_DATA_16_BIT_UUID, b'\x01'),
+        (AdvertisingData.COMPLETE_LIST_OF_128_BIT_SERVICE_CLASS_UUIDS, b'\x01\x02'),
+    ],
+)
+def test_malformed_ad_data_to_data_types(ad_type: int, ad_data: bytes) -> None:
+    ad = AdvertisingData([(ad_type, ad_data)])
+    assert data_types.data_types_from_advertising_data(ad) == [
+        data_types.GenericAdvertisingData(ad_data, AdvertisingData.Type(ad_type))
+    ]
+
+
 # -----------------------------------------------------------------------------
 def test_ad_data_legacy_constants_pick_the_same_overload() -> None:
     # Annotated so that mypy checks the body. The forwarded constants must keep

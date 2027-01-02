@@ -1018,6 +1018,19 @@ def data_type_from_advertising_data(
     return GenericAdvertisingData(advertising_data, advertising_data_type)
 
 
+def _data_type_or_generic(
+    advertising_data_type: core.AdvertisingData.Type,
+    advertising_data: bytes,
+) -> core.DataType:
+    try:
+        return data_type_from_advertising_data(advertising_data_type, advertising_data)
+    except (ValueError, TypeError, IndexError, struct.error):
+        # The data comes from a remote device and may be malformed
+        return GenericAdvertisingData(
+            advertising_data, core.AdvertisingData.Type(advertising_data_type)
+        )
+
+
 def data_types_from_advertising_data(
     advertising_data: core.AdvertisingData,
 ) -> list[core.DataType]:
@@ -1029,9 +1042,10 @@ def data_types_from_advertising_data(
       advertising_data: the AdvertisingData in which to look for the data type.
 
     Returns:
-      a list of DataType subclass instances.
+      a list of DataType subclass instances. Data that cannot be decoded is
+      returned as GenericAdvertisingData.
     """
     return [
-        data_type_from_advertising_data(ad_type, ad_data)
+        _data_type_or_generic(ad_type, ad_data)
         for (ad_type, ad_data) in advertising_data.ad_structures
     ]
