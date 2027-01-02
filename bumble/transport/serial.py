@@ -21,13 +21,16 @@ import re
 
 import serial_asyncio
 
-from bumble import hci
+from bumble import core, hci
 from bumble.transport.common import (
     StreamPacketSink,
     StreamPacketSource,
     Transport,
     TransportInitError,
+    TransportSink,
+    TransportSpecError,
 )
+from bumble.transport.h5 import H5Link
 
 # -----------------------------------------------------------------------------
 # Logging
@@ -47,6 +50,7 @@ RESYNC_PADDING_SIZE = 3 + 255
 # Through a J-Link OB virtual COM port, larger writes left the controller hung
 RESYNC_WRITE_SIZE = 64
 RESYNC_MAX_TIME = 2.0  # in seconds
+H5_ESTABLISHMENT_TIMEOUT = 30.0
 
 # -----------------------------------------------------------------------------
 # Classes and Functions
@@ -130,11 +134,73 @@ class SerialPacketSource(StreamPacketSource):
 
 
 # -----------------------------------------------------------------------------
+class SerialH5PacketSource(SerialPacketSource):
+    link: H5Link
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending: list[bytes] = []
+
+    def set_packet_sink(self, sink: TransportSink) -> None:
+        super().set_packet_sink(sink)
+        if self._pending:
+            asyncio.get_running_loop().call_soon(self._deliver_pending)
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        assert isinstance(transport, asyncio.WriteTransport)
+        self.link = H5Link(transport.write, self.on_h5_packet, self.on_transport_lost)
+        super().connection_made(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.link.close()
+        super().connection_lost(exc)
+
+    def data_received(self, data: bytes) -> None:
+        self.link.data_received(data)
+
+    def on_h5_packet(self, packet: bytes) -> None:
+        '''
+        Deliver a packet to the sink. It has already been acknowledged, so it is kept
+        until there is a sink, rather than lost.
+        '''
+        if self.sink is None or self._pending:
+            self._pending.append(packet)
+        else:
+            self._deliver(packet)
+
+    def _deliver_pending(self) -> None:
+        pending, self._pending = self._pending, []
+        for packet in pending:
+            self._deliver(packet)
+
+    def _deliver(self, packet: bytes) -> None:
+        self.parser.reset()
+        try:
+            self.parser.feed_data(packet)
+        except core.InvalidPacketError:
+            logger.warning('invalid packet, ignoring data')
+
+
+# -----------------------------------------------------------------------------
+class SerialH5PacketSink:
+    def __init__(self, transport: asyncio.WriteTransport, link: H5Link) -> None:
+        self.transport = transport
+        self.link = link
+
+    def on_packet(self, packet: bytes) -> None:
+        self.link.send(packet)
+
+    def close(self) -> None:
+        self.link.close()
+        self.transport.close()
+
+
+# -----------------------------------------------------------------------------
 async def open_serial_transport(spec: str) -> Transport:
     '''
     Open a serial port transport.
     The parameter string has this syntax:
-    <device-path>[,<speed>][,rtscts][,dsrdtr][,delay][,resync]
+    <device-path>[,<speed>][,rtscts][,dsrdtr][,delay][,resync][,h5][,even-parity]
     When <speed> is omitted, the default value of 1000000 is used
     When "rtscts" is specified, RTS/CTS hardware flow control is enabled
     When "dsrdtr" is specified, DSR/DTR hardware flow control is enabled
@@ -146,6 +212,10 @@ async def open_serial_transport(spec: str) -> Transport:
     waiting for the rest of a command or SCO packet, but not of an ACL or ISO packet.
     If the commands are not answered within 2 seconds, the port is closed and a
     TransportInitError is raised
+    When "h5" is specified, the three-wire UART (H5) protocol is used instead of H:4.
+    If the link is not established within 30 seconds, the port is closed and a
+    TransportInitError is raised. "h5" cannot be combined with "resync"
+    When "even-parity" is specified, even parity is used instead of no parity
 
     Examples:
     /dev/tty.usbmodem0006839912172
@@ -153,6 +223,8 @@ async def open_serial_transport(spec: str) -> Transport:
     /dev/tty.usbmodem0006839912172,rtscts
     /dev/tty.usbmodem0006839912172,rtscts,delay
     /dev/tty.usbmodem0006839912172,resync
+    /dev/tty.usbmodem0006839912172,115200,h5
+    /dev/tty.usbmodem0006839912172,115200,h5,even-parity
     '''
 
     speed = 1000000
@@ -160,6 +232,8 @@ async def open_serial_transport(spec: str) -> Transport:
     dsrdtr = False
     delay = 0.0
     resync = False
+    use_h5 = False
+    even_parity = False
     if ',' in spec:
         parts = spec.split(',')
         device = parts[0]
@@ -172,20 +246,27 @@ async def open_serial_transport(spec: str) -> Transport:
                 delay = DEFAULT_POST_OPEN_DELAY
             elif part == 'resync':
                 resync = True
+            elif part == 'h5':
+                use_h5 = True
+            elif part == 'even-parity':
+                even_parity = True
             elif part.isnumeric():
                 speed = int(part)
     else:
         device = spec
 
+    if use_h5 and resync:
+        raise TransportSpecError('resync cannot be used with h5')
+
     serial_transport, packet_source = await serial_asyncio.create_serial_connection(
         asyncio.get_running_loop(),
-        SerialPacketSource,
+        SerialH5PacketSource if use_h5 else SerialPacketSource,
         device,
         baudrate=speed,
         rtscts=rtscts,
         dsrdtr=dsrdtr,
+        parity='E' if even_parity else 'N',
     )
-    packet_sink = StreamPacketSink(serial_transport)
 
     logger.debug('waiting for the port to be ready')
     await packet_source.wait_until_ready()
@@ -204,10 +285,31 @@ async def open_serial_transport(spec: str) -> Transport:
     # Wait a bit after opening the port, if requested
     if delay > 0.0:
         logger.debug(f'waiting {delay} seconds after opening the port')
-        await asyncio.sleep(delay)
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            serial_transport.close()
+            raise
 
     if resync:
         logger.debug('resynchronizing with the controller')
         await packet_source.resync(serial_transport, RESYNC_MAX_TIME)
 
-    return Transport(packet_source, packet_sink)
+    if isinstance(packet_source, SerialH5PacketSource):
+        logger.debug('establishing the h5 link')
+        link = packet_source.link
+        link.speed = speed * 10 // 11 if even_parity else speed
+        link.start()
+        try:
+            await asyncio.wait_for(link.active.wait(), H5_ESTABLISHMENT_TIMEOUT)
+        except BaseException as error:
+            link.close()
+            serial_transport.close()
+            if isinstance(error, TimeoutError):
+                raise TransportInitError(
+                    'the h5 link could not be established'
+                ) from None
+            raise
+        return Transport(packet_source, SerialH5PacketSink(serial_transport, link))
+
+    return Transport(packet_source, StreamPacketSink(serial_transport))
