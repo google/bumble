@@ -216,7 +216,7 @@ class HCI_RTK_Download_ReturnParameters(hci.HCI_StatusReturnParameters):
 @dataclass
 class HCI_RTK_Download_Command(hci.HCI_SyncCommand[HCI_RTK_Download_ReturnParameters]):
     index: int = field(metadata=hci.metadata(1))
-    payload: bytes = field(metadata=hci.metadata(RTK_FRAGMENT_LENGTH))
+    payload: bytes = field(metadata=hci.metadata('*'))
 
 
 @hci.HCI_SyncCommand.sync_command(hci.HCI_GenericReturnParameters)

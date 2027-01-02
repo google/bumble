@@ -37,3 +37,9 @@ async def test_no_matching_patch_logs_rom_version(caplog):
             assert await rtk.Driver.download_for_rtl8723b(driver) is None
 
     assert 'no valid patch found for rom version 0' in caplog.text
+
+
+@pytest.mark.parametrize('length', [1, 10, rtk.RTK_FRAGMENT_LENGTH])
+def test_download_command_is_not_padded(length):
+    command = rtk.HCI_RTK_Download_Command(index=0x80, payload=bytes(length))
+    assert len(command.parameters) == 1 + length
