@@ -16,6 +16,7 @@
 # Imports
 # -----------------------------------------------------------------------------
 
+import asyncio
 from typing import Any
 from unittest import mock
 
@@ -25,7 +26,9 @@ from bumble import crypto, pairing, smp
 from bumble.core import AdvertisingData, PhysicalTransport
 from bumble.device import Device, DeviceConfiguration
 from bumble.hci import Address, Role
+from bumble.keys import MemoryKeyStore
 from bumble.pairing import LeRole, OobData, OobSharedData
+from bumble.testing.test_utils import TwoDevices
 
 
 # -----------------------------------------------------------------------------
@@ -229,3 +232,48 @@ def test_unknown_command_round_trip(pdu):
 
     assert command.payload == pdu[1:]
     assert bytes(command) == pdu
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize('sc', [False, True])
+@pytest.mark.parametrize('switch_roles', [False, True])
+@pytest.mark.asyncio
+async def test_encrypt_with_bond_after_reconnection(sc, switch_roles):
+    devices = await TwoDevices.create_with_connection()
+    for device in devices.devices:
+        device.keystore = MemoryKeyStore()
+        device.pairing_config_factory = lambda _: pairing.PairingConfig(
+            sc=sc,
+            # Use the address that the devices connect with as the identity address,
+            # so that the keys can be found when reconnecting.
+            identity_address_type=pairing.PairingConfig.AddressType.RANDOM,
+        )
+
+    # Pair, and wait until both devices have stored their keys
+    responder_paired = asyncio.Event()
+    devices.connections[1].on(
+        devices.connections[1].EVENT_PAIRING, lambda *_: responder_paired.set()
+    )
+    await asyncio.wait_for(devices.connections[0].pair(), timeout=5.0)
+    await asyncio.wait_for(responder_paired.wait(), timeout=5.0)
+
+    # Disconnect, and wait until both devices are disconnected
+    responder_disconnected = asyncio.Event()
+    devices.connections[1].on(
+        devices.connections[1].EVENT_DISCONNECTION,
+        lambda *_: responder_disconnected.set(),
+    )
+    await devices.connections[0].disconnect()
+    await asyncio.wait_for(responder_disconnected.wait(), timeout=5.0)
+
+    # Reconnect, in the same roles as when pairing or in the opposite ones
+    central, peripheral = (
+        (devices[1], devices[0]) if switch_roles else (devices[0], devices[1])
+    )
+    await peripheral.start_advertising(advertising_interval_min=1.0)
+    connection = await central.connect(peripheral.random_address)
+    assert not connection.is_encrypted
+
+    # The link can only be encrypted if both devices use the same key
+    await asyncio.wait_for(connection.encrypt(), timeout=5.0)
+    assert connection.is_encrypted
