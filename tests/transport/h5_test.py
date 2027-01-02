@@ -219,6 +219,8 @@ async def test_peer_reset_loses_link():
     a.link.start()
     b.link.start()
     await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+    b.link.send(acl(0))
+    await wait_for(lambda: a.received)
 
     sync = h5.H5Packet(h5.LINK_CONTROL_PACKET, h5.SYNC_MESSAGE)
     a.link.data_received(h5.slip_encode(bytes(sync)))
@@ -297,3 +299,24 @@ async def test_no_retransmissions_on_slow_line(monkeypatch, speed, size):
 
     assert not lost
     assert len([frame for frame in frames if len(frame) > len(packet)]) == 8
+
+
+@pytest.mark.asyncio
+async def test_late_sync_during_establishment_is_not_a_reset():
+    sent = []
+    lost = []
+    link = h5.H5Link(sent.append, lambda packet: None, lambda: lost.append(True))
+    link.start()
+
+    def receive(message):
+        packet = h5.H5Packet(h5.LINK_CONTROL_PACKET, message)
+        link.data_received(h5.slip_encode(bytes(packet)))
+
+    receive(h5.SYNC_RESPONSE_MESSAGE)
+    receive(h5.CONFIG_RESPONSE_MESSAGE)
+    sent.clear()
+    receive(h5.SYNC_MESSAGE)
+    assert not lost
+    response = h5.H5Packet(h5.LINK_CONTROL_PACKET, h5.SYNC_RESPONSE_MESSAGE)
+    assert sent == [h5.slip_encode(bytes(response))]
+    link.close()

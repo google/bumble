@@ -190,6 +190,7 @@ class H5Link:
         self.window_size = window_size
         self.speed = speed
         self._largest_frame = 0
+        self._peer_has_sent_data = False
         self.active = asyncio.Event()
         self._local_window_size = window_size
         self._peer_config = b''
@@ -277,7 +278,7 @@ class H5Link:
     def _on_link_control(self, message: bytes) -> None:
         header, body = message[:2], message[2:]
         if header == SYNC_MESSAGE:
-            if self.state == self.State.ACTIVE:
+            if self._peer_has_sent_data:
                 logger.warning('the peer has reset the link')
                 self.close()
                 self.on_lost()
@@ -308,6 +309,7 @@ class H5Link:
         return max(1, min(self._local_window_size, peer_window_size))
 
     def _on_transport_packet(self, packet: H5Packet) -> None:
+        self._peer_has_sent_data = True
         self._on_ack(packet.ack)
 
         if packet.reliable:
