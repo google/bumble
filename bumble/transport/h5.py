@@ -212,6 +212,8 @@ class H5Link:
         if self.state == self.State.CLOSED:
             return
         packet_type, payload = packet[0], packet[1:]
+        if len(payload) > MAX_PAYLOAD_SIZE:
+            raise ValueError('payload too long')
         if packet_type in RELIABLE_PACKETS:
             self._queue.append(H5Packet(packet_type, payload, reliable=True))
             self._send_queued()

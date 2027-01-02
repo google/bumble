@@ -239,3 +239,18 @@ async def test_window_size_when_response_has_no_configuration():
     assert link.active.is_set()
     assert link.window_size == 3
     link.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('packet_type', [h5.ACL_DATA_PACKET, h5.SCO_DATA_PACKET])
+async def test_too_long_packet_does_not_break_link(packet_type):
+    a, b = make_pair()
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+
+    with pytest.raises(ValueError):
+        a.link.send(bytes([packet_type]) + bytes(h5.MAX_PAYLOAD_SIZE + 1))
+    a.link.send(acl(1))
+    await wait_for(lambda: b.received)
+    assert b.received == [acl(1)]
