@@ -16,6 +16,7 @@
 # Imports
 # -----------------------------------------------------------------------------
 
+import asyncio
 from typing import Any
 from unittest import mock
 
@@ -26,6 +27,7 @@ from bumble.core import AdvertisingData, PhysicalTransport
 from bumble.device import Device, DeviceConfiguration
 from bumble.hci import Address, Role
 from bumble.pairing import LeRole, OobData, OobSharedData
+from bumble.testing.test_utils import TwoDevices
 
 
 # -----------------------------------------------------------------------------
@@ -213,6 +215,42 @@ async def test_smp_debug_mode():
 
     assert not device.smp_manager.ecc_key.x == smp.SMP_DEBUG_KEY_PUBLIC_X
     assert not device.smp_manager.ecc_key.y == smp.SMP_DEBUG_KEY_PUBLIC_Y
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize('passkey', [0, 123456])
+@pytest.mark.parametrize('sc', [False, True])
+@pytest.mark.parametrize('initiator_displays', [False, True])
+@pytest.mark.asyncio
+async def test_passkey_pairing(passkey, sc, initiator_displays):
+    class Delegate(pairing.PairingDelegate):
+        async def generate_passkey(self) -> int:
+            return passkey
+
+        async def get_number(self) -> int | None:
+            return passkey
+
+    devices = await TwoDevices.create_with_connection()
+    for device, displays in (
+        (devices[0], initiator_displays),
+        (devices[1], not initiator_displays),
+    ):
+        config = pairing.PairingConfig(
+            sc=sc,
+            mitm=True,
+            delegate=Delegate(
+                pairing.PairingDelegate.DISPLAY_OUTPUT_ONLY
+                if displays
+                else pairing.PairingDelegate.KEYBOARD_INPUT_ONLY
+            ),
+        )
+        device.pairing_config_factory = lambda _, config=config: config
+
+    await asyncio.wait_for(devices.connections[0].pair(), timeout=5.0)
+
+    # Check that the passkey was used, rather than falling back to Just Works
+    assert devices.connections[0].is_encrypted
+    assert devices.connections[0].authenticated
 
 
 # -----------------------------------------------------------------------------
