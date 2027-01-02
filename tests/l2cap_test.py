@@ -1122,6 +1122,115 @@ async def test_enhanced_credit_based_flow_control_connection_failure_insufficien
 
 
 # -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'source_cid, mtu, mps, result',
+    (
+        (0x0040, 23, 23, 'CONNECTION_SUCCESSFUL'),
+        (0x003F, 23, 23, 'CONNECTION_REFUSED_INVALID_SOURCE_CID'),
+        (0x0080, 23, 23, 'CONNECTION_REFUSED_INVALID_SOURCE_CID'),
+        (0x0040, 22, 23, 'CONNECTION_REFUSED_UNACCEPTABLE_PARAMETERS'),
+        (0x0040, 23, 22, 'CONNECTION_REFUSED_UNACCEPTABLE_PARAMETERS'),
+        (0x0040, 23, 65534, 'CONNECTION_REFUSED_UNACCEPTABLE_PARAMETERS'),
+    ),
+)
+async def test_le_credit_based_connection_request_parameters(
+    monkeypatch, source_cid: int, mtu: int, mps: int, result: str
+):
+    devices = await TwoDevices.create_with_connection()
+    server = devices[1].create_l2cap_server(spec=l2cap.LeCreditBasedChannelSpec())
+    client_manager = devices[0].l2cap_channel_manager
+    responses = list[l2cap.L2CAP_LE_Credit_Based_Connection_Response]()
+    monkeypatch.setattr(
+        client_manager,
+        'on_l2cap_le_credit_based_connection_response',
+        lambda connection, cid, frame: responses.append(frame),
+    )
+
+    client_manager.send_control_frame(
+        devices.connections[0],
+        l2cap.L2CAP_LE_SIGNALING_CID,
+        l2cap.L2CAP_LE_Credit_Based_Connection_Request(
+            identifier=client_manager.next_identifier(devices.connections[0]),
+            le_psm=server.psm,
+            source_cid=source_cid,
+            mtu=mtu,
+            mps=mps,
+            initial_credits=1,
+        ),
+    )
+    await async_barrier()
+
+    assert len(responses) == 1
+    assert responses[0].result == getattr(
+        l2cap.L2CAP_LE_Credit_Based_Connection_Response.Result, result
+    )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mtu, mps, initial_credits, result',
+    (
+        (64, 64, 1, 'ALL_CONNECTIONS_SUCCESSFUL'),
+        (63, 64, 1, 'ALL_CONNECTIONS_REFUSED_INVALID_PARAMETERS'),
+        (64, 63, 1, 'ALL_CONNECTIONS_REFUSED_INVALID_PARAMETERS'),
+        (64, 65534, 1, 'ALL_CONNECTIONS_REFUSED_INVALID_PARAMETERS'),
+        (64, 64, 0, 'ALL_CONNECTIONS_REFUSED_INVALID_PARAMETERS'),
+    ),
+)
+async def test_enhanced_credit_based_connection_request_parameters(
+    monkeypatch, mtu: int, mps: int, initial_credits: int, result: str
+):
+    devices = await TwoDevices.create_with_connection()
+    server = devices[1].create_l2cap_server(spec=l2cap.LeCreditBasedChannelSpec())
+    client_manager = devices[0].l2cap_channel_manager
+    responses = list[l2cap.L2CAP_Credit_Based_Connection_Response]()
+    monkeypatch.setattr(
+        client_manager,
+        'on_l2cap_credit_based_connection_response',
+        lambda connection, cid, frame: responses.append(frame),
+    )
+
+    client_manager.send_control_frame(
+        devices.connections[0],
+        l2cap.L2CAP_LE_SIGNALING_CID,
+        l2cap.L2CAP_Credit_Based_Connection_Request(
+            identifier=client_manager.next_identifier(devices.connections[0]),
+            spsm=server.psm,
+            mtu=mtu,
+            mps=mps,
+            initial_credits=initial_credits,
+            source_cid=[l2cap.L2CAP_LE_U_DYNAMIC_CID_RANGE_START],
+        ),
+    )
+    await async_barrier()
+
+    assert len(responses) == 1
+    assert responses[0].result == getattr(
+        l2cap.L2CAP_Credit_Based_Connection_Response.Result, result
+    )
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_enhanced_credit_based_flow_control_connection_failure_small_mtu():
+    devices = await TwoDevices.create_with_connection()
+    server = devices[1].create_l2cap_server(spec=l2cap.LeCreditBasedChannelSpec())
+
+    with pytest.raises(l2cap.L2capError) as error:
+        await devices[0].l2cap_channel_manager.create_enhanced_credit_based_channels(
+            devices.connections[0],
+            l2cap.LeCreditBasedChannelSpec(server.psm, mtu=63),
+            count=1,
+        )
+    assert (
+        error.value.error_code
+        == l2cap.L2CAP_Credit_Based_Connection_Response.Result.ALL_CONNECTIONS_REFUSED_INVALID_PARAMETERS
+    )
+
+
+# -----------------------------------------------------------------------------
 @pytest.mark.parametrize(
     'cid, payload, expected',
     [
