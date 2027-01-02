@@ -15,6 +15,9 @@
 # -----------------------------------------------------------------------------
 # Imports
 # -----------------------------------------------------------------------------
+import asyncio
+import random
+
 import pytest
 
 from bumble.transport import h5
@@ -85,3 +88,154 @@ def test_packet_payload_too_long():
 )
 def test_invalid_packet(data):
     assert h5.H5Packet.from_bytes(bytes.fromhex(data)) is None
+
+
+# -----------------------------------------------------------------------------
+class End:
+    def __init__(self, **kwargs):
+        self.peer = None
+        self.drop = lambda: False
+        self.sent = []
+        self.received = []
+        self.lost = False
+        self.link = h5.H5Link(self.write, self.received.append, self.on_lost, **kwargs)
+
+    def write(self, data):
+        self.sent.append(data)
+        if not self.drop():
+            asyncio.get_running_loop().call_soon(self.peer.link.data_received, data)
+
+    def on_lost(self):
+        self.lost = True
+
+
+def make_pair(**kwargs):
+    a, b = End(**kwargs), End()
+    a.peer, b.peer = b, a
+    return a, b
+
+
+async def wait_for(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+
+def acl(index):
+    return bytes([2, index % 256, index // 256])
+
+
+@pytest.fixture(autouse=True)
+def fast_timers(monkeypatch):
+    monkeypatch.setattr(h5, 'ESTABLISHMENT_PERIOD', 0.005)
+    monkeypatch.setattr(h5, 'RETRANSMIT_TIMEOUT', 0.005)
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_establishment_negotiates_smallest_window():
+    a, b = make_pair(window_size=2)
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+    assert a.link.window_size == b.link.window_size == 2
+
+
+@pytest.mark.asyncio
+async def test_establishment_when_peer_starts_late():
+    a, b = make_pair()
+    a.drop = lambda: True
+    a.link.start()
+    await asyncio.sleep(0.02)
+    a.drop = lambda: False
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+
+
+@pytest.mark.asyncio
+async def test_packets_sent_before_active_are_delivered():
+    a, b = make_pair()
+    a.link.send(b'\x01\x03\x0c\x00')
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: b.received)
+    assert b.received == [b'\x01\x03\x0c\x00']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('seed', [1, 2, 3])
+async def test_delivery_over_lossy_link(seed):
+    a, b = make_pair()
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+
+    rng = random.Random(seed)
+    a.drop = b.drop = lambda: rng.random() < 0.2
+    packets = [acl(i) for i in range(100)]
+    for packet in packets:
+        a.link.send(packet)
+        b.link.send(packet)
+
+    await wait_for(lambda: len(a.received) >= 100 and len(b.received) >= 100)
+    await asyncio.sleep(0.02)
+    assert a.received == packets
+    assert b.received == packets
+    assert not a.lost and not b.lost
+
+
+@pytest.mark.asyncio
+async def test_unreliable_packets_are_not_retransmitted():
+    a, b = make_pair()
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+
+    a.drop = lambda: True
+    a.link.send(b'\x03lost')
+    a.drop = lambda: False
+    a.link.send(b'\x05iso')
+    await wait_for(lambda: b.received)
+    await asyncio.sleep(0.02)
+    assert b.received == [b'\x05iso']
+
+
+@pytest.mark.asyncio
+async def test_link_is_lost_without_acknowledgements(monkeypatch):
+    monkeypatch.setattr(h5, 'MAX_RETRANSMITS', 2)
+    a, b = make_pair()
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+
+    a.drop = lambda: True
+    a.link.send(acl(0))
+    await wait_for(lambda: a.lost)
+
+
+@pytest.mark.asyncio
+async def test_peer_reset_loses_link():
+    a, b = make_pair()
+    a.link.start()
+    b.link.start()
+    await wait_for(lambda: a.link.active.is_set() and b.link.active.is_set())
+
+    sync = h5.H5Packet(h5.LINK_CONTROL_PACKET, h5.SYNC_MESSAGE)
+    a.link.data_received(h5.slip_encode(bytes(sync)))
+    assert a.lost
+
+
+@pytest.mark.asyncio
+async def test_window_size_when_response_has_no_configuration():
+    link = h5.H5Link(lambda data: None, lambda packet: None, lambda: None)
+    link.start()
+    for message in (
+        h5.SYNC_RESPONSE_MESSAGE,
+        h5.CONFIG_MESSAGE + b'\x03',
+        h5.CONFIG_RESPONSE_MESSAGE,
+    ):
+        packet = h5.H5Packet(h5.LINK_CONTROL_PACKET, message)
+        link.data_received(h5.slip_encode(bytes(packet)))
+    assert link.active.is_set()
+    assert link.window_size == 3
+    link.close()
