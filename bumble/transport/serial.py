@@ -200,7 +200,7 @@ async def open_serial_transport(spec: str) -> Transport:
     '''
     Open a serial port transport.
     The parameter string has this syntax:
-    <device-path>[,<speed>][,rtscts][,dsrdtr][,delay][,resync][,h5]
+    <device-path>[,<speed>][,rtscts][,dsrdtr][,delay][,resync][,h5][,even-parity]
     When <speed> is omitted, the default value of 1000000 is used
     When "rtscts" is specified, RTS/CTS hardware flow control is enabled
     When "dsrdtr" is specified, DSR/DTR hardware flow control is enabled
@@ -215,6 +215,7 @@ async def open_serial_transport(spec: str) -> Transport:
     When "h5" is specified, the three-wire UART (H5) protocol is used instead of H:4.
     If the link is not established within 30 seconds, the port is closed and a
     TransportInitError is raised. "h5" cannot be combined with "resync"
+    When "even-parity" is specified, even parity is used instead of no parity
 
     Examples:
     /dev/tty.usbmodem0006839912172
@@ -223,6 +224,7 @@ async def open_serial_transport(spec: str) -> Transport:
     /dev/tty.usbmodem0006839912172,rtscts,delay
     /dev/tty.usbmodem0006839912172,resync
     /dev/tty.usbmodem0006839912172,115200,h5
+    /dev/tty.usbmodem0006839912172,115200,h5,even-parity
     '''
 
     speed = 1000000
@@ -231,6 +233,7 @@ async def open_serial_transport(spec: str) -> Transport:
     delay = 0.0
     resync = False
     use_h5 = False
+    even_parity = False
     if ',' in spec:
         parts = spec.split(',')
         device = parts[0]
@@ -245,6 +248,8 @@ async def open_serial_transport(spec: str) -> Transport:
                 resync = True
             elif part == 'h5':
                 use_h5 = True
+            elif part == 'even-parity':
+                even_parity = True
             elif part.isnumeric():
                 speed = int(part)
     else:
@@ -260,6 +265,7 @@ async def open_serial_transport(spec: str) -> Transport:
         baudrate=speed,
         rtscts=rtscts,
         dsrdtr=dsrdtr,
+        parity='E' if even_parity else 'N',
     )
 
     logger.debug('waiting for the port to be ready')
@@ -292,7 +298,7 @@ async def open_serial_transport(spec: str) -> Transport:
     if isinstance(packet_source, SerialH5PacketSource):
         logger.debug('establishing the h5 link')
         link = packet_source.link
-        link.speed = speed
+        link.speed = speed * 10 // 11 if even_parity else speed
         link.start()
         try:
             await asyncio.wait_for(link.active.wait(), H5_ESTABLISHMENT_TIMEOUT)

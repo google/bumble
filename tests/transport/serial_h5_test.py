@@ -160,3 +160,22 @@ async def test_packet_received_before_sink_is_set(pty_pair):
     finally:
         loop.remove_reader(primary)
         link.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('option,parity', [('', 'N'), (',even-parity', 'E')])
+async def test_parity(pty_pair, monkeypatch, option, parity):
+    _, path = pty_pair
+    requested = []
+
+    class Stop(Exception):
+        pass
+
+    async def create(*_args, **kwargs):
+        requested.append(kwargs['parity'])
+        raise Stop
+
+    monkeypatch.setattr(serial.serial_asyncio, 'create_serial_connection', create)
+    with pytest.raises(Stop):
+        await open_transport(f'serial:{path},115200{option},h5')
+    assert requested == [parity]
