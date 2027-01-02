@@ -266,10 +266,14 @@ async def open_serial_transport(spec: str) -> Transport:
         link.start()
         try:
             await asyncio.wait_for(link.active.wait(), H5_ESTABLISHMENT_TIMEOUT)
-        except TimeoutError:
+        except BaseException as error:
             link.close()
             serial_transport.close()
-            raise TransportInitError('the h5 link could not be established') from None
+            if isinstance(error, TimeoutError):
+                raise TransportInitError(
+                    'the h5 link could not be established'
+                ) from None
+            raise
         return Transport(packet_source, SerialH5PacketSink(serial_transport, link))
 
     return Transport(packet_source, StreamPacketSink(serial_transport))

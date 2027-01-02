@@ -89,3 +89,26 @@ async def test_no_answer(pty_pair, monkeypatch):
 async def test_h5_with_resync():
     with pytest.raises(common.TransportSpecError):
         await open_transport('serial:/dev/null,h5,resync')
+
+
+@pytest.mark.asyncio
+async def test_cancelled_open_closes_link(pty_pair):
+    primary, path = pty_pair
+    loop = asyncio.get_running_loop()
+    received = bytearray()
+    loop.add_reader(primary, lambda: received.extend(os.read(primary, 4096)))
+    try:
+        task = asyncio.create_task(open_transport(f'serial:{path},h5'))
+        async with asyncio.timeout(5):
+            while not received:
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await asyncio.sleep(0.05)
+        received.clear()
+        await asyncio.sleep(2 * h5.ESTABLISHMENT_PERIOD)
+        assert not received
+    finally:
+        loop.remove_reader(primary)
