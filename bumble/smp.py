@@ -225,7 +225,7 @@ class SMP_Command:
             instance = SMP_Command()
             instance.name = code.name
             instance.code = code
-            instance.payload = pdu
+            instance.payload = pdu[1:]
             return instance
         instance = subclass(**HCI_Object.dict_from_bytes(pdu, 1, subclass.fields))
         instance.payload = pdu[1:]
@@ -259,8 +259,8 @@ class SMP_Command:
         if fields := getattr(self, 'fields', None):
             result += ':\n' + HCI_Object.format_fields(self.__dict__, fields, '  ')
         else:
-            if len(self.pdu) > 1:
-                result += f': {self.pdu.hex()}'
+            if self.payload:
+                result += f': {self.payload.hex()}'
         return result
 
 

@@ -213,3 +213,19 @@ async def test_smp_debug_mode():
 
     assert not device.smp_manager.ecc_key.x == smp.SMP_DEBUG_KEY_PUBLIC_X
     assert not device.smp_manager.ecc_key.y == smp.SMP_DEBUG_KEY_PUBLIC_Y
+
+
+# -----------------------------------------------------------------------------
+def test_unknown_command_str():
+    command = smp.SMP_Command.from_bytes(bytes([0x55, 0x01, 0x02]))
+
+    assert str(command).endswith(': 0102')
+
+
+# -----------------------------------------------------------------------------
+@pytest.mark.parametrize('pdu', [bytes([0x55]), bytes([0x55, 0x01, 0x02])])
+def test_unknown_command_round_trip(pdu):
+    command = smp.SMP_Command.from_bytes(pdu)
+
+    assert command.payload == pdu[1:]
+    assert bytes(command) == pdu
