@@ -65,6 +65,27 @@ def test_advertising_tx_power_level(power: int) -> None:
     assert str(ad) == f"[TX Power Level]: {power}"
 
 
+@pytest.mark.parametrize(
+    'ad_type, ad_data, name',
+    [
+        (AdvertisingData.FLAGS, b'', 'FLAGS'),
+        (AdvertisingData.TX_POWER_LEVEL, b'', 'TX_POWER_LEVEL'),
+        (
+            AdvertisingData.MANUFACTURER_SPECIFIC_DATA,
+            b'\x01',
+            'MANUFACTURER_SPECIFIC_DATA',
+        ),
+        (AdvertisingData.APPEARANCE, b'\x01', 'APPEARANCE'),
+        (AdvertisingData.SERVICE_DATA_16_BIT_UUID, b'\x01', 'SERVICE_DATA_16_BIT_UUID'),
+        (AdvertisingData.SHORTENED_LOCAL_NAME, b'\xff', 'SHORTENED_LOCAL_NAME'),
+        (AdvertisingData.BROADCAST_NAME, b'\xff', 'BROADCAST_NAME'),
+    ],
+)
+def test_malformed_ad_data_to_string(ad_type: int, ad_data: bytes, name: str) -> None:
+    ad = AdvertisingData([(ad_type, ad_data)])
+    assert str(ad) == f'[{name}]: {ad_data.hex()}'
+
+
 # -----------------------------------------------------------------------------
 def test_ad_data_legacy_constants_pick_the_same_overload() -> None:
     # Annotated so that mypy checks the body. The forwarded constants must keep
