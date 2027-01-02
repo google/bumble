@@ -61,7 +61,7 @@ async def test_exchange_over_pty(pty_pair):
     try:
         link.start()
         async with asyncio.timeout(5):
-            async with await open_transport(f'serial:{path},h5') as transport:
+            async with await open_transport(f'serial:{path},115200,h5') as transport:
                 sink = Sink()
                 transport.source.set_packet_sink(sink)
 
@@ -82,7 +82,7 @@ async def test_no_answer(pty_pair, monkeypatch):
     monkeypatch.setattr(serial, 'H5_ESTABLISHMENT_TIMEOUT', 0.1)
     _, path = pty_pair
     with pytest.raises(common.TransportInitError):
-        await open_transport(f'serial:{path},h5')
+        await open_transport(f'serial:{path},115200,h5')
 
 
 @pytest.mark.asyncio
@@ -98,7 +98,7 @@ async def test_cancelled_open_closes_link(pty_pair):
     received = bytearray()
     loop.add_reader(primary, lambda: received.extend(os.read(primary, 4096)))
     try:
-        task = asyncio.create_task(open_transport(f'serial:{path},h5'))
+        task = asyncio.create_task(open_transport(f'serial:{path},115200,h5'))
         async with asyncio.timeout(5):
             while not received:
                 await asyncio.sleep(0.01)
@@ -128,7 +128,7 @@ async def test_cancelled_delay_closes_port(pty_pair, monkeypatch):
     monkeypatch.setattr(
         serial.serial_asyncio, 'create_serial_connection', create_and_record
     )
-    task = asyncio.create_task(open_transport(f'serial:{path},delay,h5'))
+    task = asyncio.create_task(open_transport(f'serial:{path},115200,delay,h5'))
     async with asyncio.timeout(5):
         port = await opened
     await asyncio.sleep(0.05)
@@ -149,7 +149,7 @@ async def test_packet_received_before_sink_is_set(pty_pair):
     try:
         link.start()
         async with asyncio.timeout(5):
-            async with await open_transport(f'serial:{path},h5') as transport:
+            async with await open_transport(f'serial:{path},115200,h5') as transport:
                 event = bytes.fromhex('040e0401030c00')
                 link.send(event)
                 await asyncio.sleep(0.05)
