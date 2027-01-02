@@ -2959,7 +2959,7 @@ class HCI_SyncCommand(HCI_Command, Generic[_RP]):
 
     @classmethod
     def sync_command(
-        cls: type[_SyncCommand], return_parameters_class: type[_RP]
+        cls, return_parameters_class: type[_RP]
     ) -> Callable[[type[_SyncCommand]], type[_SyncCommand]]:
         '''
         Decorator used to declare and register subclasses and setup their
