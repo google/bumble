@@ -254,7 +254,11 @@ async def open_serial_transport(spec: str) -> Transport:
     # Wait a bit after opening the port, if requested
     if delay > 0.0:
         logger.debug(f'waiting {delay} seconds after opening the port')
-        await asyncio.sleep(delay)
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            serial_transport.close()
+            raise
 
     if resync:
         logger.debug('resynchronizing with the controller')

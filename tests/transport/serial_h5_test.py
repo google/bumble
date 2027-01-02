@@ -112,3 +112,27 @@ async def test_cancelled_open_closes_link(pty_pair):
         assert not received
     finally:
         loop.remove_reader(primary)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_delay_closes_port(pty_pair, monkeypatch):
+    _, path = pty_pair
+    opened = asyncio.get_running_loop().create_future()
+    create = serial.serial_asyncio.create_serial_connection
+
+    async def create_and_record(*args, **kwargs):
+        result = await create(*args, **kwargs)
+        opened.set_result(result[0])
+        return result
+
+    monkeypatch.setattr(
+        serial.serial_asyncio, 'create_serial_connection', create_and_record
+    )
+    task = asyncio.create_task(open_transport(f'serial:{path},delay,h5'))
+    async with asyncio.timeout(5):
+        port = await opened
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert port.is_closing()
