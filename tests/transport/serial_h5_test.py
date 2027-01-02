@@ -136,3 +136,27 @@ async def test_cancelled_delay_closes_port(pty_pair, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert port.is_closing()
+
+
+@pytest.mark.asyncio
+async def test_packet_received_before_sink_is_set(pty_pair):
+    primary, path = pty_pair
+    link = h5.H5Link(
+        lambda data: os.write(primary, data), lambda packet: None, lambda: None
+    )
+    loop = asyncio.get_running_loop()
+    loop.add_reader(primary, lambda: link.data_received(os.read(primary, 4096)))
+    try:
+        link.start()
+        async with asyncio.timeout(5):
+            async with await open_transport(f'serial:{path},h5') as transport:
+                event = bytes.fromhex('040e0401030c00')
+                link.send(event)
+                await asyncio.sleep(0.05)
+                sink = Sink()
+                transport.source.set_packet_sink(sink)
+                assert sink.packets.empty()
+                assert await sink.packets.get() == event
+    finally:
+        loop.remove_reader(primary)
+        link.close()

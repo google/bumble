@@ -27,6 +27,7 @@ from bumble.transport.common import (
     StreamPacketSource,
     Transport,
     TransportInitError,
+    TransportSink,
     TransportSpecError,
 )
 from bumble.transport.h5 import H5Link
@@ -136,6 +137,15 @@ class SerialPacketSource(StreamPacketSource):
 class SerialH5PacketSource(SerialPacketSource):
     link: H5Link
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending: list[bytes] = []
+
+    def set_packet_sink(self, sink: TransportSink) -> None:
+        super().set_packet_sink(sink)
+        if self._pending:
+            asyncio.get_running_loop().call_soon(self._deliver_pending)
+
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         assert isinstance(transport, asyncio.WriteTransport)
         self.link = H5Link(transport.write, self.on_h5_packet, self.on_transport_lost)
@@ -149,6 +159,21 @@ class SerialH5PacketSource(SerialPacketSource):
         self.link.data_received(data)
 
     def on_h5_packet(self, packet: bytes) -> None:
+        '''
+        Deliver a packet to the sink. It has already been acknowledged, so it is kept
+        until there is a sink, rather than lost.
+        '''
+        if self.sink is None or self._pending:
+            self._pending.append(packet)
+        else:
+            self._deliver(packet)
+
+    def _deliver_pending(self) -> None:
+        pending, self._pending = self._pending, []
+        for packet in pending:
+            self._deliver(packet)
+
+    def _deliver(self, packet: bytes) -> None:
         self.parser.reset()
         try:
             self.parser.feed_data(packet)
