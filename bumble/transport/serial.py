@@ -267,6 +267,7 @@ async def open_serial_transport(spec: str) -> Transport:
     if isinstance(packet_source, SerialH5PacketSource):
         logger.debug('establishing the h5 link')
         link = packet_source.link
+        link.speed = speed
         link.start()
         try:
             await asyncio.wait_for(link.active.wait(), H5_ESTABLISHMENT_TIMEOUT)

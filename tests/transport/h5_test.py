@@ -254,3 +254,46 @@ async def test_too_long_packet_does_not_break_link(packet_type):
     a.link.send(acl(1))
     await wait_for(lambda: b.received)
     assert b.received == [acl(1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('speed,size', [(115200, 4095), (115200, 1021), (9600, 251)])
+async def test_no_retransmissions_on_slow_line(monkeypatch, speed, size):
+    monkeypatch.setattr(h5, 'RETRANSMIT_TIMEOUT', 0.25)
+    loop = asyncio.get_running_loop()
+    free_at = {}
+    frames = []
+    received = {'a': [], 'b': []}
+    lost = []
+    links = {}
+
+    def make_link(name, peer):
+        def write(data):
+            frames.append(data)
+            start = max(loop.time(), free_at.get(name, 0))
+            free_at[name] = start + len(data) * 10 / speed
+            loop.call_at(free_at[name], lambda: links[peer].data_received(data))
+
+        return h5.H5Link(
+            write,
+            received[name].append,
+            lambda: lost.append(name),
+            speed=speed,
+        )
+
+    links['a'] = make_link('a', 'b')
+    links['b'] = make_link('b', 'a')
+    for link in links.values():
+        link.start()
+    await wait_for(lambda: all(link.active.is_set() for link in links.values()))
+
+    packet = bytes([h5.ACL_DATA_PACKET]) + bytes(size)
+    for _ in range(4):
+        for link in links.values():
+            link.send(packet)
+    await wait_for(lambda: len(received['a']) + len(received['b']) == 8 or lost)
+    for link in links.values():
+        link.close()
+
+    assert not lost
+    assert len([frame for frame in frames if len(frame) > len(packet)]) == 8

@@ -179,6 +179,7 @@ class H5Link:
         on_packet: Callable[[bytes], None],
         on_lost: Callable[[], None],
         window_size: int = DEFAULT_WINDOW_SIZE,
+        speed: int | None = None,
     ) -> None:
         if not 1 <= window_size <= 7:
             raise ValueError('window size must be between 1 and 7')
@@ -187,6 +188,8 @@ class H5Link:
         self.on_lost = on_lost
         self.state = self.State.UNINITIALIZED
         self.window_size = window_size
+        self.speed = speed
+        self._largest_frame = 0
         self.active = asyncio.Event()
         self._local_window_size = window_size
         self._peer_config = b''
@@ -225,6 +228,7 @@ class H5Link:
 
     def data_received(self, data: bytes) -> None:
         for frame in self._decoder.feed(data):
+            self._largest_frame = max(self._largest_frame, len(frame))
             if self.state == self.State.CLOSED:
                 return
             if (packet := H5Packet.from_bytes(frame)) is None:
@@ -236,7 +240,9 @@ class H5Link:
 
     def _transmit(self, packet: H5Packet) -> None:
         packet.ack = self._rx_seq
-        self.write(slip_encode(bytes(packet)))
+        frame = slip_encode(bytes(packet))
+        self._largest_frame = max(self._largest_frame, len(frame))
+        self.write(frame)
 
     def _send_message(self, message: bytes) -> None:
         self.write(slip_encode(bytes(H5Packet(LINK_CONTROL_PACKET, message))))
@@ -244,6 +250,17 @@ class H5Link:
     def _start_timer(self, delay: float, callback: Callable[[], None]) -> None:
         self._stop_timer()
         self._timer = asyncio.get_running_loop().call_later(delay, callback)
+
+    def _start_retransmit_timer(self) -> None:
+        '''
+        On a serial line of known speed, also allow for the time the acknowledgement
+        may spend behind a window of the largest frames in each direction.
+        '''
+        delay = RETRANSMIT_TIMEOUT
+        if self.speed:
+            frames = self.window_size + 2
+            delay += frames * self._largest_frame * 10 / self.speed
+        self._start_timer(delay, self._retransmit)
 
     def _stop_timer(self) -> None:
         if self._timer:
@@ -316,7 +333,7 @@ class H5Link:
             self._unacked.popleft()
         self._retransmits = 0
         if self._unacked:
-            self._start_timer(RETRANSMIT_TIMEOUT, self._retransmit)
+            self._start_retransmit_timer()
         else:
             self._stop_timer()
         self._send_queued()
@@ -329,9 +346,9 @@ class H5Link:
             packet.seq = self._tx_seq
             self._tx_seq = (self._tx_seq + 1) % 8
             self._unacked.append(packet)
-            if len(self._unacked) == 1:
-                self._start_timer(RETRANSMIT_TIMEOUT, self._retransmit)
             self._transmit(packet)
+            if len(self._unacked) == 1:
+                self._start_retransmit_timer()
 
     def _retransmit(self) -> None:
         self._retransmits += 1
@@ -340,6 +357,6 @@ class H5Link:
             self.close()
             self.on_lost()
             return
-        self._start_timer(RETRANSMIT_TIMEOUT, self._retransmit)
+        self._start_retransmit_timer()
         for packet in list(self._unacked):
             self._transmit(packet)
